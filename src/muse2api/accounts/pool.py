@@ -20,6 +20,8 @@ from contextlib import AbstractAsyncContextManager
 from functools import wraps
 from typing import Any, Protocol, TypeVar, cast
 
+from anyio import move_on_after
+
 from ..errors import NoAccountAvailable, UpstreamAuthError, UpstreamQuotaError, UpstreamTimeout
 from .model import Account, AccountStatus
 from .store import AccountStore
@@ -185,12 +187,14 @@ class AccountPool:
         *,
         strategy: str = "lru",
         max_concurrency: int = 1,
+        max_total_concurrency: int = 0,
         cooldown: float = 120.0,
         acquire_timeout: float = 60.0,
     ) -> None:
         self.store = store
         self.strategy: Strategy = STRATEGIES[strategy]()
         self.max_concurrency = max(1, max_concurrency)
+        self.max_total_concurrency = max_total_concurrency
         self.cooldown = cooldown
         self.acquire_timeout = acquire_timeout
         self._accounts: dict[str, Account] = {}
@@ -204,6 +208,13 @@ class AccountPool:
 
     async def persist(self) -> None:
         await self.store.save(list(self._accounts.values()))
+
+    async def set_total_concurrency(self, limit: int, *, persist: Callable[[], None] | None = None) -> None:
+        async with self._cond:
+            if persist is not None:
+                persist()
+            self.max_total_concurrency = limit
+            self._cond.notify_all()
 
     def all(self) -> list[Account]:
         return list(self._accounts.values())
@@ -256,13 +267,15 @@ class AccountPool:
         free: list[Account] = []
         busy = False
         back_at: float | None = None
+        at_capacity = bool(self.max_total_concurrency and
+                           sum(self._inflight.values()) >= self.max_total_concurrency)
         for acc in self._accounts.values():
             if acc.id in excluded or not acc.enabled or acc.status == AccountStatus.INVALID:
                 continue
             if not acc.is_available(now):  # cooling down
                 back_at = acc.cooldown_until if back_at is None else min(back_at, acc.cooldown_until)
                 continue
-            if self._inflight[acc.id] >= self.max_concurrency:
+            if at_capacity or self._inflight[acc.id] >= self.max_concurrency:
                 busy = True
                 continue
             free.append(acc)
@@ -302,9 +315,10 @@ class AccountPool:
 
     async def acquire(
         self, *, exclude: Iterable[str] = (), hint: str | None = None, kind: str | None = None,
+        queue_timeout: float | None = None,
     ) -> Account:
         exclude = tuple(exclude)
-        deadline = time.monotonic() + self.acquire_timeout
+        deadline = time.monotonic() + (self.acquire_timeout if queue_timeout is None else queue_timeout)
         async with self._cond:
             while True:
                 free, busy, back_at = self._candidates(exclude, kind)
@@ -313,10 +327,8 @@ class AccountPool:
                 self._fail_fast(deadline, busy=busy, back_at=back_at)
                 # Wake on release, or when the soonest cooldown ends (nothing notifies that).
                 wait = self._next_wait(deadline, back_at)
-                try:
-                    await asyncio.wait_for(self._cond.wait(), timeout=wait)
-                except asyncio.TimeoutError:
-                    continue
+                with move_on_after(wait):
+                    await self._cond.wait()
 
     async def release(self, account: Account, error: BaseException | None = None) -> None:
         async with self._cond:
@@ -352,8 +364,9 @@ class AccountPool:
     @_asynccontextmanager
     async def lease(
         self, *, exclude: Iterable[str] = (), hint: str | None = None, kind: str | None = None,
+        queue_timeout: float | None = None,
     ) -> AsyncIterator[Lease]:
-        acc = await self.acquire(exclude=exclude, hint=hint, kind=kind)
+        acc = await self.acquire(exclude=exclude, hint=hint, kind=kind, queue_timeout=queue_timeout)
         lease = Lease(acc)
         try:
             yield lease

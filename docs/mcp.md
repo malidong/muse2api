@@ -123,18 +123,41 @@ The server serializes calls with the same `user` and permits one text or
 vision call in flight per MCP process by default. Set
 `MUSE_MCP_SYNC_CONCURRENCY` to adjust the limit and
 `MUSE_MCP_SYNC_QUEUE_TIMEOUT` to adjust the total time allowed to wait for a
-slot and the conversation lock. The default wait is five seconds. A second
+slot and the conversation lock. The default wait is 300 seconds. A second
 MCP process using the same SQLite file receives a busy error for a managed
-conversation that is already in progress. Search,
-media submission and media status calls run independently of those slots.
+conversation that is already in progress. Search, media submission and media
+status calls run independently of the MCP chat slots.
 
-In a live smoke test, wait for each media job to finish before submitting the
-next one so it does not compete for the same browser account.
+Muse2API's browser driver shares a pool across direct API requests and MCP
+requests, including background image and video jobs. Its default
+`MUSE2API_BROWSER_MAX_CONCURRENCY=1` allows one browser request in flight
+across all accounts. Set it to `0` for per-account limits only. The pool
+waits up to `MUSE2API_POOL_ACQUIRE_TIMEOUT` seconds for capacity (default 180).
+
+Edit the limit in **Overview → MCP tool access → Browser concurrency**.
+Saving applies the limit immediately and preserves it on the data volume
+across restarts. This saved value takes precedence over the environment
+default. Reducing the limit lets active requests finish before admitting
+more. Each account's limit still applies. To run multiple MCP chat or vision
+calls concurrently, also configure `MUSE_MCP_SYNC_CONCURRENCY` on the
+companion. Turns within the same managed conversation remain serialized.
+
+`MUSE_MCP_CHAT_TIMEOUT` sets the total HTTP budget for chat and vision after
+leaving the MCP queue (default 600 seconds). MCP retries once within that
+budget if Muse2API confirms it never submitted the turn. A timeout after
+possible submission leaves the managed turn unresolved. When Muse still shows
+a reply being generated, Muse2API continues waiting up to its chat deadline.
+If you increase the queue or chat timeout, increase your client's tool timeout and the timeout of
+any proxy in front of the companion accordingly.
 
 Image and video submissions return immediately. Use `muse_task_status` every
 few seconds while a task is `queued` or `running`. Success includes artifact
 URLs. Failure includes the upstream task error. Submit again only if a new
 generation is intended.
+
+An asynchronous media job stays queued until it acquires a browser slot.
+`MUSE2API_MEDIA_QUEUE_TIMEOUT` sets that queue budget in seconds (default
+1800). The image or video generation timeout starts separately.
 
 Image inputs accept a public HTTP(S) URL, an image data URL, or the
 `image_ref` returned with a Muse image artifact. An `image_ref` lets Muse pass
@@ -164,7 +187,7 @@ Add this entry to `~/.codex/config.toml`:
 [mcp_servers.muse]
 command = "/absolute/path/to/muse_mcp/.venv/bin/muse-mcp"
 env_vars = ["MUSE2API_API_KEY"]
-tool_timeout_sec = 130
+tool_timeout_sec = 960
 ```
 
 ### Claude Code over stdio
@@ -221,6 +244,49 @@ HTTP clients send `Authorization: Bearer <MUSE_MCP_TOKEN>`. For agents on
 other machines, set `MUSE_MCP_MEDIA_BASE_URL` to a Muse2API or media-proxy base
 address they can reach. Muse2API media URLs act as download links.
 
+### Verify after upgrading
+
+Reuse the gateway data mount and the companion history volume when
+recreating the containers. If the gateway's environment still sets
+`MUSE2API_POOL_ACQUIRE_TIMEOUT=60`, update it to `180` to use the new
+foreground queue budget. The saved dashboard concurrency setting carries
+over on the gateway data volume.
+
+Check the gateway readiness endpoint on the Docker host:
+
+```sh
+curl -fsS http://127.0.0.1:18610/readyz
+```
+
+Connect an MCP client using the tool token, list the tools, and run one
+short `muse_chat` call. Supply a fresh `user` if you want to confirm that
+the conversation appears under **Saved conversations** in the dashboard.
+
+### Troubleshoot with Docker logs
+
+Run these commands from the checkout with the default Compose files. If
+your deployment uses overrides, include them in the corresponding command.
+
+```sh
+docker compose logs --since 10m muse2api
+docker compose --env-file .env.mcp -f compose.mcp.yml logs --since 10m muse-mcp
+```
+
+Use the `X-Request-ID` response header to find the gateway's `api_request`
+event. For an MCP call, start with the companion's `mcp_backend_submit`
+event. Both logs use the same `request_id` for that HTTP attempt. The gateway
+logs the HTTP status, error code when available, and elapsed time.
+
+| Event | What to check |
+| --- | --- |
+| `browser_admission_failed` | The request could not acquire an account. Check queue time and the account and browser concurrency limits. |
+| `browser_timeout` | A browser operation or an upstream reply timed out. Read the reason and whether the gateway marked it safe to retry. |
+| `mcp_backend_http_error` or `mcp_backend_transport_error` | Check the HTTP status or transport error type. Search the gateway log for the same request ID. |
+| `media_queued`, `media_started`, `media_finished` | Follow the job by `task_id`. The final event includes the task status and any error code. |
+
+The companion logs at `INFO` by default. Set `MUSE_MCP_LOG_LEVEL` to change
+it. The gateway uses `MUSE2API_LOG_LEVEL`.
+
 ## Connect MCP clients
 
 The examples use the companion's default host endpoint
@@ -244,7 +310,7 @@ connection. [Codex MCP documentation](https://developers.openai.com/codex/mcp)
 [mcp_servers.muse]
 url = "http://127.0.0.1:18611/mcp"
 bearer_token_env_var = "MUSE_MCP_TOKEN"
-tool_timeout_sec = 130
+tool_timeout_sec = 960
 ```
 
 ### Claude Code
@@ -258,6 +324,7 @@ connection. [Claude Code MCP documentation](https://code.claude.com/docs/en/mcp)
   "mcpServers": {
     "muse": {
       "type": "http",
+      "timeout": 960000,
       "url": "http://127.0.0.1:18611/mcp",
       "headers": {
         "Authorization": "Bearer ${MUSE_MCP_TOKEN}"
@@ -284,7 +351,7 @@ use the dashboard switch. [Antigravity MCP documentation](https://antigravity.go
       "headers": {
         "Authorization": "Bearer REPLACE_WITH_YOUR_MCP_TOKEN"
       },
-      "timeoutSeconds": 130
+      "timeoutSeconds": 960
     }
   }
 }

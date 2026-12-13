@@ -31,6 +31,7 @@ from ...drivers.base import ChatRequest, InputImage
 from ...errors import InvalidRequest, Muse2APIError
 from ...services.container import Services
 from ..deps import conversation_key, get_services, require_api_key
+from ..disconnect import while_connected
 
 log = logging.getLogger(__name__)
 router = APIRouter(tags=["responses"], dependencies=[Depends(require_api_key)])
@@ -263,7 +264,8 @@ async def create_response(body: ResponseRequest, request: Request,
 
     if not body.stream:
         # The driver's final reply text itself, not a join of streamed deltas.
-        return _non_streaming_response(await svc.gateway.chat_complete(req), ids, flat)
+        text = await while_connected(request, svc.gateway.chat_complete(req))
+        return _non_streaming_response(text, ids, flat)
 
     stream = svc.gateway.chat_stream(req)
     ctx = _RespStreamCtx(svc, cancel, ids, flat)

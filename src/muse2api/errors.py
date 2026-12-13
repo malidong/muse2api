@@ -27,6 +27,12 @@ class InvalidRequest(Muse2APIError):
     code = "invalid_request"
 
 
+class ClientDisconnected(Muse2APIError):
+    status_code = 499
+    error_type = "client_error"
+    code = "client_disconnected"
+
+
 class Unauthorized(Muse2APIError):
     status_code = 401
     error_type = "authentication_error"
@@ -87,6 +93,13 @@ class UpstreamQuotaError(UpstreamError):
 class UpstreamTimeout(UpstreamError):
     status_code = 504
     code = "upstream_timeout"
+    retry_safe = False
+
+    def to_body(self) -> dict[str, Any]:
+        body = super().to_body()
+        if self.retry_safe:
+            body["error"]["retry_safe"] = True
+        return body
 
 
 class UpstreamRefused(UpstreamError):

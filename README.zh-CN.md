@@ -206,7 +206,7 @@ print(resp.choices[0].message.content)
 
 **多轮对话**
 
-对话默认无状态：每个请求都在 muse.ai 开一个新对话，并发送完整的 `messages` 历史，不同客户端不会接进同一个对话。传一个固定的 `user`，同一段对话就会留在同一个对话里，后续只发送新的用户消息，速度更快。这个标识按 API key 隔离，两把 key 传相同的 `user` 也不会混在一起。每个账号同时服务 `MUSE2API_ACCOUNT_MAX_CONCURRENCY` 段对话（默认 4），每段一个标签页；并预先开好 `MUSE2API_WARM_THREADS` 个对话（默认 2），新对话约 5 秒就能回复，而不是 20～40 秒。每个 muse.ai 账号只有一台云端虚拟机，同一账号上的多段对话会互相拖慢：实测一个账号一次一个请求约 5 秒，同时三个各约 20 秒，同时十个要 33～95 秒并有超时。给一个账号多开标签页没有用；10 人左右请准备 3 个以上账号，账号池会把请求分摊过去。
+对话默认无状态：每个请求都在 muse.ai 开一个新对话，并发送完整的 `messages` 历史，不同客户端不会接进同一个对话。传一个固定的 `user`，同一段对话就会留在同一个对话里，后续只发送新的用户消息，速度更快。这个标识按 API key 隔离，两把 key 传相同的 `user` 也不会混在一起。浏览器驱动默认在所有账号间一次只处理一个请求（`MUSE2API_BROWSER_MAX_CONCURRENCY`）。在这个限制内，每个账号可用的标签页上限为 `MUSE2API_ACCOUNT_MAX_CONCURRENCY`（默认 4），并预先开好 `MUSE2API_WARM_THREADS` 个对话（默认 2），新对话约 5 秒就能回复，而不是 20～40 秒。每个 muse.ai 账号只有一台云端虚拟机，同一账号上的多段对话会互相拖慢：实测一个账号一次一个请求约 5 秒，同时三个各约 20 秒，同时十个要 33～95 秒并有超时。给一个账号多开标签页没有用；10 人左右请准备 3 个以上账号，账号池会把请求分摊过去。
 
 **文生图**
 
@@ -323,6 +323,8 @@ muse.ai 的会话 cookie 都是 httpOnly，页面脚本读不到；一个小小�
 
 除了 admin key 和 `MUSE2API_API_KEY`（仍可用，日志里记为 `legacy`），`/v1/*` 接受任何未被吊销的 key：在控制台或用 `POST /admin/keys {"name": "..."}` 创建。key 长这样 `m2a-...`，只在创建时展示一次；`data/keys.json` 只存它们的 SHA-256 哈希和 8 字符前缀。每个 `/v1/*` 请求（`/v1/media/*` 下载除外）都会记到 `data/requests.db`（SQLite），含 key、模型、账号、状态码、延迟和客户端 IP（识别 `CF-Connecting-IP` / `X-Forwarded-For`）。任务状态轮询会被打标，控制台和统计可以排除它们。
 
+浏览器并发可在控制台的 **Overview → MCP tool access → Browser concurrency** 中调整。部署后验证与日志排查见 [MCP 运维说明](docs/mcp.md#troubleshoot-with-docker-logs)。HTTP 响应头的 `X-Request-ID` 可用于定位网关请求。MCP 调用在两个容器的日志中使用同一个请求 ID，异步媒体任务则按 `task_id` 跟踪。
+
 ## 配置
 
 所有配置来自环境变量（前缀 `MUSE2API_`）或 `.env` 文件。完整列表见 [.env.example](.env.example)。常用的：
@@ -339,6 +341,9 @@ muse.ai 的会话 cookie 都是 httpOnly，页面脚本读不到；一个小小�
 | `MUSE2API_PUBLIC_BASE` | 空 | 媒体链接的公开 base URL；空时从请求推导 |
 | `MUSE2API_POOL_STRATEGY` | `lru` | 账号调度：`lru` / `round_robin` / `affinity` |
 | `MUSE2API_MAX_FAILOVER` | `2` | 换账号重试的最大次数 |
+| `MUSE2API_POOL_ACQUIRE_TIMEOUT` | `180` | 前台请求等待账号的最长时间（秒） |
+| `MUSE2API_MEDIA_QUEUE_TIMEOUT` | `1800` | 异步图片和视频任务等待账号的最长时间（秒） |
+| `MUSE2API_BROWSER_MAX_CONCURRENCY` | `1` | 所有账号的浏览器请求并发上限，设为 `0` 时仅使用单账号限额 |
 | `MUSE2API_ACCOUNT_MAX_CONCURRENCY` | `4` | 每个账号的并行请求数（browser driver：每请求一个 tab，每个 tab 约占 300 MB 内存） |
 | `MUSE2API_WARM_THREADS` | `2` | 每个账号预先开好的对话数。muse.ai 新对话的第一条回复要 20～40 秒，已开好的对话约 5 秒，所以需要新对话的请求会放进预热好的对话里。每个预热对话多花一条短消息的额度；并发至少要 2 |
 | `MUSE2API_CHROMIUM_PATH` | 自动探测 | 浏览器可执行文件路径 |

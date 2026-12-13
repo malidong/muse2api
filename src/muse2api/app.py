@@ -135,7 +135,8 @@ def create_app(settings: Settings | None = None, driver: MuseDriver | None = Non
     app.state.services = services
 
     @app.exception_handler(Muse2APIError)
-    async def _muse_error(_: Request, exc: Muse2APIError) -> JSONResponse:
+    async def _muse_error(request: Request, exc: Muse2APIError) -> JSONResponse:
+        request.state.error_code = exc.code
         return JSONResponse(exc.to_body(), status_code=exc.status_code)
 
     @app.exception_handler(RequestValidationError)

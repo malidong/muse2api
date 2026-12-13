@@ -82,11 +82,13 @@ class Settings(BaseSettings):
     )
     image_timeout: float = 240.0
     video_timeout: float = 600.0
+    media_queue_timeout: float = Field(default=1800.0, gt=0, allow_inf_nan=False)
 
     # --- account pool ---
     pool_strategy: PoolStrategyName = "affinity"
-    pool_acquire_timeout: float = 60.0
+    pool_acquire_timeout: float = 180.0
     account_max_concurrency: int = 4
+    browser_max_concurrency: int = Field(default=1, ge=0)
     account_cooldown: float = 120.0
     max_failover: int = 2
 

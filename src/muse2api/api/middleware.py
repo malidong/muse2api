@@ -8,13 +8,18 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 import re
 import time
 from typing import Any, cast
+from uuid import uuid4
 
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 from ..services.request_log import RequestLog, current_record
+
+log = logging.getLogger(__name__)
+_REQUEST_ID = re.compile(r"[a-fA-F0-9]{32}")
 
 # Public media downloads are not API calls worth logging.
 _SKIP_PREFIXES = ("/v1/media/",)
@@ -85,6 +90,8 @@ class RequestLogMiddleware:
         """Inspect outgoing ASGI messages and record status/stream/SSE errors."""
         if message["type"] == "http.response.start":
             self._record_start(record, message)
+            message = {**message, "headers": [*message.get("headers", []),
+                                             (b"x-request-id", record["request_id"].encode("ascii"))]}
         elif message["type"] == "http.response.body":
             self._record_body(record, error_body, message)
         await send(message)
@@ -105,6 +112,9 @@ class RequestLogMiddleware:
         for k, v in scope.get("headers", []):
             if k == b"user-agent":
                 record["user_agent"] = v.decode("latin-1")[:200]
+            elif k == b"x-request-id" and _REQUEST_ID.fullmatch(v.decode("latin-1")):
+                record["request_id"] = v.decode("ascii")
+        record.setdefault("request_id", uuid4().hex)
         return record
 
     async def _finalize(
@@ -147,5 +157,14 @@ class RequestLogMiddleware:
             record["error"] = (str(exc) or type(exc).__name__)[:_MAX_ERROR_LEN]
             raise
         finally:
+            status = record["status_code"]
+            if status >= 400 or record.get("error") or (scope["method"] == "POST" and not record["poll"]):
+                route = getattr(scope.get("route"), "path", "?")
+                log.log(
+                    logging.WARNING if status >= 400 or record.get("error") else logging.INFO,
+                    "api_request request_id=%s method=%s route=%s status=%s code=%s task_id=%s account=%s elapsed_ms=%d",
+                    record["request_id"], record["method"], route, status, state.get("error_code", "-"),
+                    state.get("task_id", "-"), record.get("account_id", "-"), (time.perf_counter() - started) * 1000,
+                )
             current_record.reset(token)
             await self._finalize(state, record, error_body, started)

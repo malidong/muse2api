@@ -15,7 +15,7 @@ from time import time
 from uuid import uuid4
 from weakref import WeakValueDictionary
 
-from anyio import CancelScope
+from anyio import CancelScope, fail_after
 from mcp.server.mcpserver.exceptions import ToolError
 from pydantic import TypeAdapter
 
@@ -223,8 +223,13 @@ async def _reserve(
     resource: asyncio.Lock | asyncio.Semaphore, deadline: float
 ) -> AsyncIterator[None]:
     try:
-        await asyncio.wait_for(resource.acquire(), timeout=deadline - asyncio.get_running_loop().time())
-    except asyncio.TimeoutError:
+        remaining = deadline - asyncio.get_running_loop().time()
+        if remaining <= 0:
+            raise TimeoutError
+        with fail_after(remaining):
+            await resource.acquire()
+    except TimeoutError:
+        log.warning("mcp_chat_queue_timeout")
         raise ToolError("Muse MCP is busy. The request did not start. Try again later.") from None
     try:
         yield

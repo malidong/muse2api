@@ -3,17 +3,20 @@
 from __future__ import annotations
 
 import logging
+import time
 import types
 from collections.abc import AsyncGenerator, AsyncIterator, Awaitable, Callable
 from contextlib import AbstractAsyncContextManager
 from functools import wraps
 from typing import Any, TypeVar, cast
 
+from anyio.lowlevel import checkpoint
+
 from ..accounts.model import Account
 from ..accounts.pool import AccountPool, Lease
 from ..drivers.base import ChatRequest, ImageRequest, MediaResult, MuseDriver, VideoRequest
-from ..errors import NoAccountAvailable, UpstreamError
-from .request_log import note_account
+from ..errors import NoAccountAvailable, UpstreamError, UpstreamTimeout
+from .request_log import current_record, note_account
 
 log = logging.getLogger(__name__)
 T = TypeVar("T")
@@ -76,20 +79,42 @@ class Gateway:
 
     @_asynccontextmanager
     async def _lease(self, exclude: list[str], hint: str | None,
-                     kind: str | None = None, *, first_attempt: bool = False) -> AsyncIterator[Lease]:
+                     kind: str | None = None, *, previous: UpstreamError | None = None,
+                     queue_timeout: float | None = None) -> AsyncIterator[Lease]:
         if not self.driver.requires_account and not self.pool.all():
             note_account(_ANONYMOUS.id)
             yield Lease(_ANONYMOUS)
             return
+        acquired = False
+        queued_at = time.monotonic()
+        request_id = (current_record.get() or {}).get("request_id", "-")
         try:
-            async with self.pool.lease(exclude=exclude, hint=hint, kind=kind) as lease:
-                first_attempt = False
+            async with self.pool.lease(exclude=exclude, hint=hint, kind=kind, queue_timeout=queue_timeout) as lease:
+                acquired = True
                 note_account(lease.account.id)
+                queue_ms = (time.monotonic() - queued_at) * 1000
+                if queue_ms >= 1000:
+                    log.info("browser_admitted request_id=%s account=%s queue_ms=%d",
+                             request_id, lease.account.id, queue_ms)
                 yield lease
         except NoAccountAvailable as exc:
-            if first_attempt:
+            if not acquired:
+                log.warning("browser_admission_failed request_id=%s queue_ms=%d reason=%s",
+                            request_id, (time.monotonic() - queued_at) * 1000, exc.message)
+                if previous is not None:
+                    log.warning("Failover account unavailable (%s); retaining upstream error: %s", exc, previous)
+                    raise previous from exc
                 exc.retry_safe = True
             raise
+        except UpstreamTimeout as exc:
+            log.warning("browser_timeout request_id=%s retry_safe=%s reason=%s",
+                        request_id, exc.retry_safe, exc.message)
+            raise
+
+    @staticmethod
+    def _preserve_retry_safety(exc: UpstreamError, previous: UpstreamError | None) -> None:
+        if isinstance(exc, UpstreamTimeout) and previous is not None and not getattr(previous, "retry_safe", False):
+            exc.retry_safe = False
 
     def _should_retry(self, exc: UpstreamError, attempt: int, tried: list[str],
                       kind: str | None = None) -> bool:
@@ -100,14 +125,17 @@ class Gateway:
 
     async def chat_stream(self, req: ChatRequest) -> AsyncIterator[str]:
         tried: list[str] = []
+        previous = None
         for attempt in range(self.max_failover + 1):
-            async with self._lease(tried, req.conversation_hint) as lease:
+            async with self._lease(tried, req.conversation_hint, previous=previous) as lease:
                 emitted = False
                 try:
                     async for delta in self.driver.chat_stream(lease.account, req):
                         emitted = True
                         yield delta
                 except UpstreamError as exc:
+                    self._preserve_retry_safety(exc, previous)
+                    previous = exc
                     lease.fail(exc)
                     tried.append(lease.account.id)
                     # Once text reached the client we cannot transparently switch accounts.
@@ -123,13 +151,22 @@ class Gateway:
                                hint=req.conversation_hint)
 
     async def _run(self, fn: Callable[[Account], Awaitable[T]], hint: str | None = None,
-                   kind: str | None = None) -> T:
+                   kind: str | None = None, *,
+                   queue_timeout: float | None = None, on_start: Callable[[], None] | None = None) -> T:
         tried: list[str] = []
+        previous = None
         for attempt in range(self.max_failover + 1):
-            async with self._lease(tried, hint, kind, first_attempt=attempt == 0) as lease:
+            async with self._lease(tried, hint, kind, previous=previous,
+                                   queue_timeout=queue_timeout if attempt == 0 else None) as lease:
+                # A disconnect and a newly available account can wake on the same loop turn.
+                await checkpoint()
+                if attempt == 0 and on_start is not None:
+                    on_start()
                 try:
                     return await fn(lease.account)
                 except UpstreamError as exc:
+                    self._preserve_retry_safety(exc, previous)
+                    previous = exc
                     lease.fail(exc)
                     tried.append(lease.account.id)
                     if not self._should_retry(exc, attempt, tried, kind):
@@ -138,8 +175,14 @@ class Gateway:
         message = "unreachable"
         raise AssertionError(message)
 
-    async def generate_image(self, req: ImageRequest) -> list[MediaResult]:
-        return await self._run(lambda acc: self.driver.generate_image(acc, req))
+    async def generate_image(
+        self, req: ImageRequest, *, queue_timeout: float | None = None, on_start: Callable[[], None] | None = None,
+    ) -> list[MediaResult]:
+        return await self._run(lambda acc: self.driver.generate_image(acc, req),
+                               queue_timeout=queue_timeout, on_start=on_start)
 
-    async def generate_video(self, req: VideoRequest) -> MediaResult:
-        return await self._run(lambda acc: self.driver.generate_video(acc, req), kind="video")
+    async def generate_video(
+        self, req: VideoRequest, *, queue_timeout: float | None = None, on_start: Callable[[], None] | None = None,
+    ) -> MediaResult:
+        return await self._run(lambda acc: self.driver.generate_video(acc, req), kind="video",
+                               queue_timeout=queue_timeout, on_start=on_start)
