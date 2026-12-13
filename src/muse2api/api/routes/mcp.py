@@ -3,15 +3,15 @@
 from __future__ import annotations
 
 import json
-from contextlib import suppress
 from pathlib import Path
-from tempfile import NamedTemporaryFile
 from typing import Annotated, Literal, TypeVar
 
 from fastapi import APIRouter, Depends, Query, Response
 from httpx import AsyncClient, HTTPError, InvalidURL
 from pydantic import AnyHttpUrl, BaseModel, ConfigDict, Field, StrictBool
 
+from ...core.atomic import write_atomic_text
+from ...core.mcp_config import CLIENT_TOOL_TIMEOUT
 from ...core.mcp_history_models import HISTORY_PAGE_SIZE, HistoryPage, HistoryRetention
 from ...errors import InvalidRequest, Muse2APIError
 from ...services.container import Services
@@ -91,7 +91,7 @@ def download_config(
     filename = f"muse-{client}.json"
     media_type = "application/json"
     if client == "codex":
-        lines = ["[mcp_servers.muse]", f"url = {json.dumps(str(url))}", "tool_timeout_sec = 130"]
+        lines = ["[mcp_servers.muse]", f"url = {json.dumps(str(url))}", f"tool_timeout_sec = {CLIENT_TOOL_TIMEOUT}"]
         if gateway:
             lines += [
                 "", "[mcp_servers.muse.env_http_headers]",
@@ -106,14 +106,14 @@ def download_config(
     else:
         entry: dict[str, str | int]
         if client == "claude":
-            entry = {"type": "http", "url": str(url)}
+            entry = {"type": "http", "url": str(url), "timeout": CLIENT_TOOL_TIMEOUT * 1000}
             headers = (
                 {"x-litellm-api-key": "${MUSE_LITELLM_AUTHORIZATION}",
                  auth_header: "${MUSE_UPSTREAM_AUTHORIZATION}"}
                 if gateway else {"Authorization": "Bearer ${MUSE_MCP_TOKEN}"}
             )
         else:
-            entry = {"serverUrl": str(url), "timeoutSeconds": 130}
+            entry = {"serverUrl": str(url), "timeoutSeconds": CLIENT_TOOL_TIMEOUT}
             headers = (
                 {"x-litellm-api-key": "Bearer REPLACE_WITH_YOUR_LITELLM_KEY",
                  auth_header: "Bearer REPLACE_WITH_YOUR_MCP_TOKEN"}
@@ -147,17 +147,9 @@ def set_access(
     body: MCPAccess, svc: Annotated[Services, Depends(get_services)], response: Response
 ) -> MCPAccess:
     path = _access_path(svc)
-    temporary = None
     try:
-        with NamedTemporaryFile(mode="w", encoding="utf-8", dir=path.parent, delete=False) as file:
-            temporary = Path(file.name)
-            file.write(body.model_dump_json())
-        temporary.replace(path)
+        write_atomic_text(path, body.model_dump_json())
     except OSError:
         raise Muse2APIError("Could not save MCP access settings.", code="mcp_access_unavailable") from None
-    finally:
-        if temporary is not None:
-            with suppress(OSError):
-                temporary.unlink(missing_ok=True)
     response.headers["Cache-Control"] = "no-store"
     return body

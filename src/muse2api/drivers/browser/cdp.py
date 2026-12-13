@@ -12,11 +12,16 @@ from collections.abc import Callable
 from typing import Any
 
 from websockets.asyncio.client import ClientConnection, connect
+from websockets.exceptions import ConnectionClosed
 
 log = logging.getLogger(__name__)
 
 
 class CDPError(RuntimeError):
+    pass
+
+
+class CDPTimeout(CDPError):
     pass
 
 
@@ -30,7 +35,10 @@ class CDPSession:
 
     @classmethod
     async def connect(cls, ws_url: str) -> CDPSession:
-        ws = await connect(ws_url, max_size=None, ping_interval=None, open_timeout=15)
+        try:
+            ws = await connect(ws_url, max_size=None, ping_interval=None, open_timeout=15)
+        except (TimeoutError, asyncio.TimeoutError) as exc:
+            raise CDPTimeout("Chromium did not open the DevTools connection within 15s") from exc
         return cls(ws)
 
     @property
@@ -84,11 +92,21 @@ class CDPSession:
         msg_id = next(self._ids)
         fut: asyncio.Future[dict[str, Any]] = asyncio.get_running_loop().create_future()
         self._pending[msg_id] = fut
-        await self._ws.send(json.dumps({"id": msg_id, "method": method, "params": params or {}}))
+
+        async def exchange() -> dict[str, Any]:
+            await self._ws.send(json.dumps({"id": msg_id, "method": method, "params": params or {}}))
+            return await fut
+
         try:
-            return await asyncio.wait_for(fut, timeout)
+            return await asyncio.wait_for(exchange(), timeout)
+        except (TimeoutError, asyncio.TimeoutError) as exc:
+            raise CDPTimeout(f"Chromium did not answer {method} within {timeout:g}s") from exc
+        except ConnectionClosed as exc:
+            raise CDPError(f"Chromium closed the DevTools connection during {method}") from exc
         finally:
             self._pending.pop(msg_id, None)
+            if not fut.cancel() and not fut.cancelled():
+                fut.exception()
 
     async def evaluate(self, expression: str, *, await_promise: bool = False,
                        timeout: float = 30.0) -> Any:

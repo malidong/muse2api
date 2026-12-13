@@ -12,6 +12,7 @@ from ..core.matting import Matting
 from ..core.media import MediaStore
 from ..drivers.base import MuseDriver
 from ..drivers.registry import create_driver
+from .browser_concurrency import BrowserConcurrency
 from .gateway import Gateway
 from .request_log import RequestLog, current_record
 from .tasks import Task, TaskManager
@@ -33,10 +34,15 @@ class Services:
     def build(cls, settings: Settings, driver: MuseDriver | None = None) -> Services:
         settings.ensure_dirs()
         driver = driver or create_driver(settings)
+        browser_limit = (
+            BrowserConcurrency.load(settings.data_dir, settings.browser_max_concurrency)
+            if settings.driver == "browser" else 0
+        )
         pool = AccountPool(
             JsonAccountStore(settings.accounts_file),
             strategy=settings.pool_strategy,
             max_concurrency=settings.account_max_concurrency,
+            max_total_concurrency=browser_limit,
             cooldown=settings.account_cooldown,
             acquire_timeout=settings.pool_acquire_timeout,
         )

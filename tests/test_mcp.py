@@ -338,6 +338,8 @@ async def test_confirmed_capacity_rejection_does_not_block_conversation(tmp_path
     responses = [
         _reply("OK"),
         httpx.Response(503, json={"error": {"code": "no_account_available", "retry_safe": True}}),
+        httpx.Response(503, json={"error": {"code": "no_account_available", "retry_safe": True}}),
+        httpx.Response(504, json={"error": {"code": "upstream_timeout", "retry_safe": True}}),
         _reply("Continued"),
         httpx.Response(503, json={"error": {"code": "no_account_available"}}),
     ]

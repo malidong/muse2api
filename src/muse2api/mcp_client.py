@@ -2,17 +2,23 @@
 
 from __future__ import annotations
 
+import asyncio
 import base64
+import logging
 import re
 from typing import Any, Literal
 from urllib.parse import urlsplit
+from uuid import uuid4
 
 import httpx
 from mcp.server.mcpserver.exceptions import ToolError
 from pydantic import BaseModel, Field
 
+from .core.mcp_config import CHAT_TIMEOUT
 from .core.media import load_image_ref
 from .errors import InvalidRequest
+
+log = logging.getLogger(__name__)
 
 MediaKind = Literal["image", "video"]
 _TASK_PATH = {"image": "/v1/images/generations", "video": "/v1/videos"}
@@ -58,41 +64,61 @@ class MuseChatOutcomeUnknown(ToolError):
     """Muse might have received the chat turn even though the reply is unavailable."""
 
 
+class _RejectedChat(ToolError):
+    """The gateway confirmed that the browser did not submit a chat turn."""
+
+
 class MuseImageExpired(ToolError):
     """A referenced image no longer exists."""
 
 
-def _safe_capacity_rejection(response: httpx.Response) -> bool:
-    if response.status_code != 503:
+def _safe_chat_rejection(response: httpx.Response) -> bool:
+    expected = {503: "no_account_available", 504: "upstream_timeout"}.get(response.status_code)
+    if expected is None:
         return False
     try:
         error = response.json()["error"]
-        return error["code"] == "no_account_available" and error.get("retry_safe") is True
+        return error["code"] == expected and error.get("retry_safe") is True
     except (ValueError, TypeError, KeyError):
         return False
 
 
 class MuseAPI:
-    def __init__(self, client: httpx.AsyncClient, media_base_url: str | None = None) -> None:
+    def __init__(
+        self, client: httpx.AsyncClient, media_base_url: str | None = None, *, chat_timeout: float = CHAT_TIMEOUT,
+    ) -> None:
         self.client = client
         self.media_base_url = media_base_url
+        self.chat_timeout = chat_timeout
 
     async def _request(
         self, method: str, path: str, *, chat: bool = False, **kwargs: Any
     ) -> dict[str, Any]:
+        request_id = uuid4().hex
+        if method == "POST":
+            log.info("mcp_backend_submit request_id=%s route=%s", request_id, path)
         try:
-            response = await self.client.request(method, path, **kwargs)
+            response = await self.client.request(method, path, headers={"X-Request-ID": request_id}, **kwargs)
             response.raise_for_status()
             result = response.json()
         except httpx.HTTPStatusError as exc:
             message = f"Muse2API returned HTTP {exc.response.status_code} for {method} {path}."
-            if chat and exc.response.status_code >= 500 and not _safe_capacity_rejection(exc.response):
+            safe_rejection = chat and _safe_chat_rejection(exc.response)
+            log.warning("mcp_backend_http_error request_id=%s route=%s status=%s retry_safe=%s",
+                        request_id, path, exc.response.status_code, safe_rejection)
+            if safe_rejection:
+                raise _RejectedChat(message) from None
+            if chat and exc.response.status_code >= 500:
                 raise MuseChatOutcomeUnknown(f"{message} The chat outcome is unknown.") from None
             raise ToolError(message) from None
-        except (httpx.ConnectError, httpx.ConnectTimeout, httpx.PoolTimeout):
+        except (httpx.ConnectError, httpx.ConnectTimeout, httpx.PoolTimeout) as exc:
+            log.warning("mcp_backend_transport_error request_id=%s route=%s type=%s",
+                        request_id, path, type(exc).__name__)
             message = f"Could not connect to Muse2API for {method} {path}."
             raise ToolError(message) from None
-        except httpx.RequestError:
+        except httpx.RequestError as exc:
+            log.warning("mcp_backend_transport_error request_id=%s route=%s type=%s",
+                        request_id, path, type(exc).__name__)
             if chat:
                 raise MuseChatOutcomeUnknown(
                     "Muse2API did not return a chat reply. The chat outcome is unknown."
@@ -100,11 +126,16 @@ class MuseAPI:
             message = f"Muse2API request failed for {method} {path}."
             raise ToolError(message) from None
         except ValueError:
+            log.warning("mcp_backend_invalid_json request_id=%s route=%s", request_id, path)
             if chat:
                 raise MuseChatOutcomeUnknown(
                     "Muse2API returned invalid chat JSON. The chat outcome is unknown."
                 ) from None
             raise ToolError("Muse2API returned invalid JSON.") from None
+        except asyncio.CancelledError:
+            if method == "POST":
+                log.info("mcp_backend_cancelled request_id=%s route=%s", request_id, path)
+            raise
         if not isinstance(result, dict):
             if chat:
                 raise MuseChatOutcomeUnknown("Muse2API returned an unexpected chat response.")
@@ -200,12 +231,30 @@ class MuseAPI:
         return payload
 
     async def send_chat(self, payload: dict[str, Any]) -> str:
-        response = await self._request(
-            "POST",
-            "/v1/chat/completions",
-            chat=True,
-            json=payload,
-        )
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + self.chat_timeout
+        for attempt in range(2):
+            remaining = deadline - loop.time()
+            try:
+                response = await asyncio.wait_for(
+                    self._request(
+                        "POST", "/v1/chat/completions", chat=True, json=payload,
+                        timeout=httpx.Timeout(remaining, connect=min(5.0, remaining)),
+                    ),
+                    timeout=remaining,
+                )
+            except _RejectedChat:
+                if attempt or deadline - loop.time() <= 1.0:
+                    raise
+                log.info("mcp_chat_retry reason=confirmed_pre_submit_rejection")
+                continue
+            except (TimeoutError, asyncio.TimeoutError):
+                raise MuseChatOutcomeUnknown("Muse2API chat timed out. The chat outcome is unknown.") from None
+            return self._chat_answer(response)
+        raise AssertionError("chat retry loop exhausted")
+
+    @staticmethod
+    def _chat_answer(response: dict[str, Any]) -> str:
         try:
             answer = response["choices"][0]["message"]["content"]
         except (KeyError, IndexError, TypeError):

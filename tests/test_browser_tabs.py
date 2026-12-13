@@ -7,10 +7,13 @@ import itertools
 
 import pytest
 
-from muse2api.accounts import Account
+from muse2api.accounts import Account, AccountPool, JsonAccountStore
 from muse2api.config import Settings
-from muse2api.drivers.base import ChatRequest
+from muse2api.drivers.base import ChatRequest, VideoRequest
+from muse2api.drivers.browser.cdp import CDPSession, CDPTimeout
 from muse2api.drivers.browser.driver import BrowserDriver, _Tab
+from muse2api.errors import UpstreamError, UpstreamTimeout
+from muse2api.services.gateway import Gateway
 
 
 class _FakeSession:
@@ -101,6 +104,95 @@ async def test_failed_open_releases_its_slot(driver, monkeypatch):
     a = await driver._checkout(ACC)
     b = await driver._checkout(ACC)  # both slots still usable
     assert a is not b
+
+
+@pytest.mark.parametrize("stall_during_write", [False, True])
+async def test_unanswered_cdp_command_reports_the_method_and_releases_pending_command(stall_during_write):
+    class UnresponsiveSocket:
+        async def __aiter__(self):
+            await asyncio.Future()
+            yield ""
+
+        async def send(self, message):
+            if stall_during_write:
+                await asyncio.Future()
+
+        async def close(self):
+            pass
+
+    session = CDPSession(UnresponsiveSocket())  # type: ignore[arg-type]
+    try:
+        with pytest.raises(CDPTimeout, match=r"Page\.navigate"):
+            await asyncio.wait_for(session.send("Page.navigate", timeout=0.01), timeout=1)
+        assert not session._pending
+    finally:
+        await session.close()
+
+
+@pytest.mark.parametrize("failed_step", ["_state", "_fill_input", "_submit_input"])
+async def test_chat_cdp_timeout_closes_tab_and_only_pre_submit_can_retry(driver, monkeypatch, failed_step):
+    async def resolve(*args):
+        return "hi", [], False
+
+    async def state(tab):
+        return {}
+
+    async def unresponsive(*args):
+        raise CDPTimeout("Chromium did not answer Runtime.evaluate")
+
+    monkeypatch.setattr(driver, "_resolve_thread", resolve)
+    monkeypatch.setattr(driver, "_state", state)
+    monkeypatch.setattr(driver, "_fill_input", _noop)
+    monkeypatch.setattr(driver, failed_step, unresponsive)
+    with pytest.raises(UpstreamTimeout, match="Runtime.evaluate") as caught:
+        await driver.chat_complete(ACC, ChatRequest(prompt="hi", model="m"))
+    assert caught.value.retryable is (failed_step != "_submit_input")
+    assert caught.value.to_body()["error"].get("retry_safe", False) is (failed_step != "_submit_input")
+    assert (await driver.health())["tabs"] == 0
+
+
+def test_visible_generation_can_outlast_first_token_timeout_but_not_chat_timeout(driver):
+    req = ChatRequest(prompt="hi", model="m", first_token_timeout=10, timeout=30)
+    driver._enforce_stream_deadlines(req, 15, got_first=False, generating=True)
+    with pytest.raises(UpstreamTimeout, match="no first token"):
+        driver._enforce_stream_deadlines(req, 15, got_first=False, generating=False)
+    with pytest.raises(UpstreamTimeout, match="reply timed out"):
+        driver._enforce_stream_deadlines(req, 35, got_first=False, generating=True)
+
+
+@pytest.mark.parametrize("download_recovers", [True, False])
+async def test_video_download_retries_the_same_artifact_without_resubmitting(
+    driver, tmp_path, monkeypatch, download_recovers,
+):
+    submissions, downloads = [], []
+    pool = AccountPool(JsonAccountStore(tmp_path / "accounts.json"), strategy="round_robin")
+    await pool.upsert(ACC.model_copy())
+    await pool.upsert(Account(id="second"))
+
+    async def submit(tab):
+        submissions.append(tab.account_id)
+
+    async def fetch(tab, source, kind):
+        downloads.append((tab.target_id, source))
+        if len(downloads) == 1 or not download_recovers:
+            raise UpstreamError("artifact unavailable")
+        return {"b64": "dmlkZW8="}
+
+    for name in ("_new_thread", "_attach", "_fill_input"):
+        monkeypatch.setattr(driver, name, _noop)
+    monkeypatch.setattr(driver, "_state", lambda tab: _ready({}))
+    monkeypatch.setattr(driver, "_wait_media", lambda *a, **kw: _ready({"src": "blob:artifact"}))
+    monkeypatch.setattr(driver, "_submit_input", submit)
+    monkeypatch.setattr(driver, "_fetch_artifact", fetch)
+    gateway = Gateway(pool, driver)
+    req = VideoRequest(prompt="test", model="muse-video")
+    if download_recovers:
+        assert (await gateway.generate_video(req)).data == b"video"
+    else:
+        with pytest.raises(UpstreamError, match="artifact unavailable"):
+            await gateway.generate_video(req)
+    assert submissions == [ACC.id]
+    assert len(downloads) == 2 and downloads[0] == downloads[1]
 
 
 async def test_close_then_checkin_closes_once(driver, monkeypatch):
@@ -257,7 +349,8 @@ async def _run_begin_chat(driver, monkeypatch, tab, req, on_thread=True):
     monkeypatch.setattr(driver, "_new_thread", fake_new)
     monkeypatch.setattr(driver, "_state", fake_state)
     monkeypatch.setattr(driver, "_attach", fake_attach)
-    monkeypatch.setattr(driver, "_send", fake_send)
+    monkeypatch.setattr(driver, "_fill_input", fake_send)
+    monkeypatch.setattr(driver, "_submit_input", _noop)
     monkeypatch.setattr(driver, "_on_thread", fake_on)
     await driver._begin_chat(ACC, req)
     return sent, new_thread, spy_checkout.prefer  # type: ignore[attr-defined]
@@ -347,7 +440,7 @@ async def test_anonymous_chat_does_not_restore_the_saved_thread(driver, monkeypa
                       meta={"hot_page": {"hint": "k:alice", "turns": [["user", "hi"]],
                                          "url": "https://muse.ai/thread/abc", "image_count": 0}})
     monkeypatch.setattr(driver, "_checkout", lambda acc, prefer=None: _ready(tab))
-    for name in ("_new_thread", "_attach", "_send"):
+    for name in ("_new_thread", "_attach", "_fill_input", "_submit_input"):
         monkeypatch.setattr(driver, name, _noop)
     monkeypatch.setattr(driver, "_state", lambda t: _ready({}))
     await driver._begin_chat(account, ChatRequest(prompt="hi", model="muse-chat", turns=[("user", "hi")]))
@@ -430,11 +523,11 @@ async def test_media_leaves_a_warm_tab_alone(driver, monkeypatch):
     await driver._checkin(warm)
     taken = []
 
-    async def prepare(tab, prompt, images):
+    async def navigate(tab):
         taken.append(tab)
         raise RuntimeError("stop")
 
-    monkeypatch.setattr(driver, "_prepare", prepare)
+    monkeypatch.setattr(driver, "_new_thread", navigate)
     with pytest.raises(RuntimeError):
         await driver._generate(ACC, "a cat", [], "image", 1, on_progress=None, cancel=None)
     assert taken and taken[0] is not warm and warm.warm

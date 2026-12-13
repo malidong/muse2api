@@ -99,9 +99,40 @@ async def test_chat_capacity_error_identifies_rejection_before_first_dispatch(tm
                 await gateway.chat_complete(request)
         assert before_dispatch.value.to_body()["error"]["retry_safe"] is True
 
-        with pytest.raises(NoAccountAvailable) as after_dispatch:
+        with pytest.raises(UpstreamError, match="first dispatch failed") as after_dispatch:
             await gateway.chat_complete(request)
         assert "retry_safe" not in after_dispatch.value.to_body()["error"]
+
+
+async def test_global_limit_queues_work_even_when_another_account_is_free(tmp_path: Path):
+    pool = await _pool(tmp_path, max_total_concurrency=1)
+    first = await pool.acquire()
+    queued = asyncio.create_task(pool.acquire(exclude={first.id}))
+    await asyncio.sleep(0)
+    assert not queued.done()
+    await pool.release(first)
+    second = await queued
+    assert second.id != first.id
+    await pool.release(second)
+
+
+async def test_changing_global_limit_wakes_waiters_and_drains_active_leases(tmp_path: Path):
+    pool = await _pool(tmp_path, n=3, max_total_concurrency=1)
+    first = await pool.acquire()
+    second_waiter = asyncio.create_task(pool.acquire())
+    await asyncio.sleep(0)
+    assert not second_waiter.done()
+    await pool.set_total_concurrency(2)
+    second = await asyncio.wait_for(second_waiter, 0.1)
+
+    await pool.set_total_concurrency(1)
+    third_waiter = asyncio.create_task(pool.acquire())
+    await pool.release(first)
+    await asyncio.sleep(0)
+    assert not third_waiter.done()
+    await pool.release(second)
+    third = await asyncio.wait_for(third_waiter, 0.1)
+    await pool.release(third)
 
 
 async def test_single_account_failure_keeps_original_error(tmp_path: Path):

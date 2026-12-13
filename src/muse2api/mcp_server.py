@@ -27,7 +27,9 @@ from starlette.responses import JSONResponse, Response
 from starlette.routing import get_route_path
 from starlette.types import ASGIApp, Receive, Scope, Send
 
+from .core.mcp_config import CHAT_TIMEOUT, SYNC_QUEUE_TIMEOUT
 from .core.mcp_history_models import HistoryQuery, HistoryRetention
+from .log import setup_logging
 from .mcp_client import ChatTurn, MediaKind, MediaTask, MuseAPI, SearchHit, search_searxng
 from .mcp_history import ChatCoordinator, ConversationStore
 
@@ -57,7 +59,7 @@ def create_server(
     *,
     search: httpx.AsyncClient | None = None,
     sync_limit: int = 1,
-    queue_timeout: float = 5.0,
+    queue_timeout: float = SYNC_QUEUE_TIMEOUT,
 ) -> MCPServer:
     chat = ChatCoordinator(muse, store, sync_limit, queue_timeout)
 
@@ -254,7 +256,7 @@ async def _run(args: argparse.Namespace, api_key: str, token: str) -> None:
         ) as search,
     ):
         server = create_server(
-            MuseAPI(client, _base_url(media_base) if media_base else None),
+            MuseAPI(client, _base_url(media_base) if media_base else None, chat_timeout=args.chat_timeout),
             store,
             search=search if search_url else None,
             sync_limit=args.sync_limit,
@@ -282,6 +284,7 @@ def main() -> None:
     parser.add_argument("--host", default="127.0.0.1")
     parser.add_argument("--port", type=int, default=18611)
     args = parser.parse_args()
+    setup_logging(os.environ.get("MUSE_MCP_LOG_LEVEL", "INFO"))
     api_key = os.environ.get("MUSE2API_API_KEY", "").strip()
     token = os.environ.get("MUSE_MCP_TOKEN", "").strip()
     if not api_key:
@@ -290,11 +293,12 @@ def main() -> None:
         parser.error("MUSE_MCP_TOKEN is required for HTTP transport.")
     try:
         args.sync_limit = int(os.environ.get("MUSE_MCP_SYNC_CONCURRENCY", "1"))
-        args.queue_timeout = float(os.environ.get("MUSE_MCP_SYNC_QUEUE_TIMEOUT", "5"))
+        args.queue_timeout = float(os.environ.get("MUSE_MCP_SYNC_QUEUE_TIMEOUT", SYNC_QUEUE_TIMEOUT))
+        args.chat_timeout = float(os.environ.get("MUSE_MCP_CHAT_TIMEOUT", CHAT_TIMEOUT))
     except ValueError:
-        parser.error("Set MUSE_MCP_SYNC_CONCURRENCY to an integer and MUSE_MCP_SYNC_QUEUE_TIMEOUT to seconds.")
-    if args.sync_limit < 1 or not 0 < args.queue_timeout < float("inf"):
-        parser.error("MUSE_MCP_SYNC_CONCURRENCY and MUSE_MCP_SYNC_QUEUE_TIMEOUT must be positive and finite.")
+        parser.error("Set MCP concurrency to an integer and queue and chat timeouts to seconds.")
+    if args.sync_limit < 1 or not all(0 < timeout < float("inf") for timeout in (args.queue_timeout, args.chat_timeout)):
+        parser.error("MCP concurrency and queue and chat timeouts must be positive and finite.")
     state_home = Path(os.environ.get("XDG_STATE_HOME") or Path.home() / ".local" / "state")
     args.history_path = Path(
         os.environ.get("MUSE_MCP_HISTORY_DB") or state_home / "muse-mcp" / "history.sqlite3"

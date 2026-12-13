@@ -46,6 +46,27 @@ def test_mcp_access_is_admin_controlled_and_persists(
         assert restarted.put("/admin/mcp", headers=admin, json={"enabled": True}).json() == {"enabled": True}
 
 
+def test_browser_concurrency_requires_admin_and_survives_restart(settings, auth, admin):
+    settings.driver = "browser"
+    settings.browser_max_concurrency = 2
+    url = "/admin/browser/concurrency"
+    app = create_app(settings, MockDriver(delay=0))
+    with TestClient(app) as client:
+        assert client.get(url, headers=auth).status_code == 401
+        assert client.put(url, headers=auth, json={"limit": 3}).status_code == 401
+        assert client.get(url, headers=admin).json() == {"enabled": True, "limit": 2, "per_account": 4}
+        assert client.put(url, headers=admin, json={"limit": -1}).status_code == 400
+        assert client.put(url, headers=admin, json={"limit": True}).status_code == 400
+        assert client.put(url, headers=admin, json={"limit": 3}).json()["limit"] == 3
+        assert app.state.services.pool.max_total_concurrency == 3
+        assert client.put(url, headers=admin, json={"limit": 0}).json()["limit"] == 0
+
+    with TestClient(create_app(settings, MockDriver(delay=0))) as client:
+        status = client.get(url, headers=admin)
+        assert status.json() == {"enabled": True, "limit": 0, "per_account": 4}
+        assert status.headers["Cache-Control"] == "no-store"
+
+
 @pytest.mark.parametrize("connection", ["direct", "litellm"])
 def test_download_mcp_client_configs(client: TestClient, auth: dict[str, str], admin: dict[str, str], connection):
     endpoint = "https://llm.example/office/mcp" if connection == "litellm" else "http://127.0.0.1:18611/mcp"
@@ -67,11 +88,12 @@ def test_download_mcp_client_configs(client: TestClient, auth: dict[str, str], a
         downloaded[name] = response
 
     codex = downloaded["codex"].text.splitlines()
-    assert codex[:3] == ["[mcp_servers.muse]", f'url = "{endpoint}"', "tool_timeout_sec = 130"]
+    assert codex[:3] == ["[mcp_servers.muse]", f'url = "{endpoint}"', "tool_timeout_sec = 960"]
     claude = downloaded["claude"].json()["mcpServers"]["muse"]
     antigravity = downloaded["antigravity"].json()["mcpServers"]["muse"]
     assert claude["type"] == "http" and claude["url"] == endpoint
-    assert antigravity["serverUrl"] == endpoint and antigravity["timeoutSeconds"] == 130
+    assert claude["timeout"] == 960_000
+    assert antigravity["serverUrl"] == endpoint and antigravity["timeoutSeconds"] == 960
     if connection == "litellm":
         assert codex[4:] == [
             "[mcp_servers.muse.env_http_headers]",

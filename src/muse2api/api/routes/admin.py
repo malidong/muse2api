@@ -21,6 +21,7 @@ from ...accounts.keepalive import renew_account
 from ...accounts.model import Account, AccountStatus
 from ...auth.keys import ApiKey
 from ...errors import InvalidRequest, Muse2APIError, NotFound
+from ...services.browser_concurrency import BrowserConcurrency
 from ...services.container import Services
 from ...services.request_log import RequestQuery
 from ...upstream.muse import missing_session_cookies
@@ -115,6 +116,32 @@ async def status(svc: Annotated[Services, Depends(get_services)]) -> dict[str, A
         "capabilities": svc.driver.capabilities.__dict__,
         "accounts": svc.pool.stats(),
     }
+
+
+@router.get("/browser/concurrency")
+async def get_browser_concurrency(
+    svc: Annotated[Services, Depends(get_services)], response: Response,
+) -> dict[str, bool | int]:
+    response.headers["Cache-Control"] = "no-store"
+    return {
+        "enabled": svc.settings.driver == "browser",
+        "limit": svc.pool.max_total_concurrency,
+        "per_account": svc.pool.max_concurrency,
+    }
+
+
+@router.put("/browser/concurrency")
+async def set_browser_concurrency(
+    body: BrowserConcurrency, svc: Annotated[Services, Depends(get_services)], response: Response,
+) -> dict[str, bool | int]:
+    if svc.settings.driver != "browser":
+        raise InvalidRequest("Browser concurrency is only available with the browser driver.")
+    try:
+        await svc.pool.set_total_concurrency(body.limit, persist=lambda: body.save(svc.settings.data_dir))
+    except OSError:
+        raise Muse2APIError("Could not save the browser concurrency limit.",
+                           code="browser_concurrency_unavailable") from None
+    return await get_browser_concurrency(svc, response)
 
 
 @router.get("/accounts")

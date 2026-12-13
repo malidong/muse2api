@@ -3,6 +3,7 @@ from __future__ import annotations
 import base64
 import mimetypes
 import time
+from collections.abc import Callable
 from dataclasses import replace
 from typing import Annotated, Any, cast
 
@@ -17,6 +18,7 @@ from ...errors import InvalidRequest, NotFound
 from ...services.container import Services
 from ...services.tasks import Task
 from ..deps import get_services, public_base, require_api_key
+from ..disconnect import while_connected
 from ..schemas import ImageGenerationRequest
 
 router = APIRouter(tags=["images"], dependencies=[Depends(require_api_key)])
@@ -60,7 +62,7 @@ async def _generate(body: ImageGenerationRequest, refs: list[InputImage],
         raise InvalidRequest(message)
     if body.async_:
         return _submit(body, refs, request, svc)
-    return await _run(body, refs, public_base(request), svc)
+    return await while_connected(request, _run(body, refs, public_base(request), svc))
 
 
 def _submit(body: ImageGenerationRequest, refs: list[InputImage], request: Request,
@@ -70,8 +72,8 @@ def _submit(body: ImageGenerationRequest, refs: list[InputImage], request: Reque
     body = body.model_copy(update={"response_format": "url"})  # keep base64 out of tasks.json
     base = public_base(request)
 
-    async def runner(_progress: ProgressCallback) -> dict[str, Any]:
-        return await _run(body, refs, base, svc)
+    async def runner(progress: ProgressCallback, start: Callable[[], None]) -> dict[str, Any]:
+        return await _run(body, refs, base, svc, progress=progress, on_start=start)
 
     meta: dict[str, Any] = {"model": spec.id, "prompt": body.prompt, "size": body.size,
                              "n": body.n, "references": len(refs)}
@@ -81,13 +83,19 @@ def _submit(body: ImageGenerationRequest, refs: list[InputImage], request: Reque
 
 
 async def _run(body: ImageGenerationRequest, refs: list[InputImage], base: str,
-               svc: Services) -> dict[str, Any]:
+               svc: Services, *, progress: ProgressCallback | None = None,
+               on_start: Callable[[], None] | None = None) -> dict[str, Any]:
     spec = resolve_model(body.model, "image")
     transparent = body.background == "transparent"
     prompt = f"{body.prompt.rstrip('. ')}. {_CUTOUT_HINT}" if transparent else body.prompt
     req = ImageRequest(prompt=prompt, model=spec.id, size=body.size, n=body.n,
-                       reference_images=refs, timeout=svc.settings.image_timeout)
-    results = await svc.gateway.generate_image(req)
+                       reference_images=refs, timeout=svc.settings.image_timeout, on_progress=progress)
+    if on_start is None:
+        results = await svc.gateway.generate_image(req)
+    else:
+        results = await svc.gateway.generate_image(
+            req, queue_timeout=svc.settings.media_queue_timeout, on_start=on_start,
+        )
     if transparent:
         # After the gateway call, so the account is not held during matting.
         results = [replace(r, data=await svc.matting.remove(r.data), mime="image/png")

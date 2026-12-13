@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from collections.abc import Callable
 from typing import Annotated, Any
 
 from fastapi import APIRouter, Depends, Request
@@ -39,11 +40,11 @@ async def create_video(body: VideoCreateRequest, request: Request,
     first_frame = InputImage(*(await load_image_ref(frame_ref))) if frame_ref else None
     base = public_base(request)
 
-    async def runner(progress: ProgressCallback) -> dict[str, Any]:
+    async def runner(progress: ProgressCallback, start: Callable[[], None]) -> dict[str, Any]:
         req = VideoRequest(prompt=body.prompt, model=spec.id, size=body.size,
                            duration=body.duration or body.seconds, first_frame=first_frame,
                            timeout=svc.settings.video_timeout, on_progress=progress)
-        result = await svc.gateway.generate_video(req)
+        result = await svc.gateway.generate_video(req, queue_timeout=svc.settings.media_queue_timeout, on_start=start)
         name = svc.media.save(result.data, result.mime, prefix="vid")
         return {"url": f"{base}/v1/media/{name}", "mime": result.mime,
                 "width": result.width, "height": result.height}

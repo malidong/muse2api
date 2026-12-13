@@ -51,7 +51,7 @@ from ..base import (
     VideoRequest,
 )
 from . import dom, html_markdown
-from .cdp import CDPError, CDPSession
+from .cdp import CDPError, CDPSession, CDPTimeout
 from .chromium import ChromiumProcess, find_chromium
 from .html_markdown import html_to_markdown
 
@@ -308,6 +308,8 @@ class BrowserDriver(MuseDriver):
             return tab
         try:
             tab = await self._open_tab(account)
+        except CDPError as exc:
+            raise self._browser_error(exc, submitted=False) from exc
         finally:
             async with self._tab_cond:
                 self._opening[account.id] -= 1
@@ -589,6 +591,10 @@ class BrowserDriver(MuseDriver):
             await asyncio.sleep(1.0)
 
     async def _send(self, tab: Tab, prompt: str) -> None:
+        await self._fill_input(tab, prompt)
+        await self._submit_input(tab)
+
+    async def _fill_input(self, tab: Tab, prompt: str) -> None:
         res: dict[str, Any] | None = await tab.session.evaluate(dom.fill_input(prompt))
         if not (res or {}).get("ok"):
             message = f"cannot fill chat input: {(res or {}).get('err')}"
@@ -597,6 +603,8 @@ class BrowserDriver(MuseDriver):
         if (res or {}).get("len") != len(prompt):
             log.warning("chat input holds %s chars, prompt has %s — the page "
                         "truncated the prompt", (res or {}).get("len"), len(prompt))
+
+    async def _submit_input(self, tab: Tab) -> None:
         deadline = time.monotonic() + 5
         while time.monotonic() < deadline:
             if await tab.session.evaluate(dom.CLICK_SEND) == "clicked":
@@ -656,12 +664,15 @@ class BrowserDriver(MuseDriver):
                      tab.thread_url or "new thread", snippet)
         return state
 
-    async def _prepare(self, tab: Tab, prompt: str, images: list[InputImage]) -> dict[str, Any]:
-        await self._new_thread(tab)
-        base = await self._state(tab)
-        await self._attach(tab, images)
-        await self._send(tab, prompt)
-        return base
+    @staticmethod
+    def _browser_error(exc: CDPError, *, submitted: bool) -> UpstreamError:
+        if isinstance(exc, CDPTimeout):
+            error = UpstreamTimeout(str(exc))
+            error.retry_safe = error.retryable = not submitted
+            return error
+        error = UpstreamError(f"browser error: {exc}")
+        error.retryable = not submitted
+        return error
 
     async def _deny_approvals(self, tab: Tab) -> None:
         denied: list[Any] = await tab.session.evaluate(dom.DENY_APPROVALS) or []
@@ -779,12 +790,13 @@ class BrowserDriver(MuseDriver):
         """Send ``req`` on the saved conversation when it continues that page."""
         hint = req.conversation_hint or ""
         tab = await self._pick_chat_tab(account, req)
-        previous_url = ""
-        with contextlib.suppress(Exception):  # the URL only feeds a guard
-            previous_url = await self._href(tab)
-        _prompt_debug(f"begin hint={hint!r} tab_url_before={previous_url!r} "
-                      f"tab_warm={tab.warm} tab_turns={len(tab.turns)}")
+        submitted = False
         try:
+            previous_url = ""
+            with contextlib.suppress(Exception):  # the URL only feeds a guard
+                previous_url = await self._href(tab)
+            _prompt_debug(f"begin hint={hint!r} tab_url_before={previous_url!r} "
+                          f"tab_warm={tab.warm} tab_turns={len(tab.turns)}")
             prompt, images, fresh = await self._resolve_thread(tab, account, req, hint)
             base = await self._state(tab)
             if fresh and base.get("agentCount"):
@@ -805,12 +817,28 @@ class BrowserDriver(MuseDriver):
                           f"base_last_len={len(base.get('lastText', ''))} "
                           f"prompt_len={len(prompt)} prompt>>>{prompt}<<<")
             await self._attach(tab, images)
-            await self._send(tab, prompt)
+            await self._fill_input(tab, prompt)
+            submitted = True
+            await self._submit_input(tab)
         except CDPError as exc:
             await self._close_tab(tab)
             await self._checkin(tab)
-            message = f"browser error: {exc}"
-            raise UpstreamError(message) from exc
+            raise self._browser_error(exc, submitted=submitted) from exc
+        except UpstreamTimeout as exc:
+            exc.retry_safe = exc.retryable = not submitted
+            await self._close_tab(tab)
+            raise
+        except asyncio.CancelledError:
+            await self._close_tab(tab)
+            raise
+        except UpstreamError as exc:
+            if submitted:
+                exc.retryable = False
+                await self._close_tab(tab)
+            else:
+                self._forget(tab)
+                await self._checkin(tab)
+            raise
         except BaseException:
             self._forget(tab)
             await self._checkin(tab)
@@ -819,12 +847,12 @@ class BrowserDriver(MuseDriver):
             return tab, base
 
     def _enforce_stream_deadlines(self, req: ChatRequest, elapsed: float,
-                                  *, got_first: bool) -> None:
+                                  *, got_first: bool, generating: bool) -> None:
         """Raise when the stream exceeds the overall or first-token deadlines."""
         if elapsed > req.timeout:
             message = "assistant reply timed out"
             raise UpstreamTimeout(message)
-        if not got_first and elapsed > req.first_token_timeout:
+        if not got_first and not generating and elapsed > req.first_token_timeout:
             message = "no first token from assistant"
             raise UpstreamTimeout(message)
 
@@ -884,14 +912,15 @@ class BrowserDriver(MuseDriver):
         base_count = base.get("agentCount", 0)
         started = time.monotonic()
         last: str | None = None
-        stable, got_first = 0, False
+        stable, got_first, generating = 0, False, False
         while True:
             if req.cancel and req.cancel.is_set():
                 return
             elapsed = time.monotonic() - started
-            self._enforce_stream_deadlines(req, elapsed, got_first=got_first)
+            self._enforce_stream_deadlines(req, elapsed, got_first=got_first, generating=generating)
             await asyncio.sleep(POLL_INTERVAL)
             st = await self._state(tab)
+            generating = bool(st.get("generating"))
             if st.get("approval"):
                 await self._deny_approvals(tab)
                 continue
@@ -944,8 +973,18 @@ class BrowserDriver(MuseDriver):
                     yield tail
         except CDPError as exc:
             await self._close_tab(tab)
-            message = f"browser error: {exc}"
-            raise UpstreamError(message) from exc
+            raise self._browser_error(exc, submitted=True) from exc
+        except UpstreamTimeout as exc:
+            exc.retryable = False
+            await self._close_tab(tab)
+            raise
+        except asyncio.CancelledError:
+            await self._close_tab(tab)
+            raise
+        except UpstreamError as exc:
+            if not isinstance(exc, UpstreamQuotaError):
+                exc.retryable = False
+            raise
         finally:
             await self._finish_stream(tab, account, req, finished=finished)
 
@@ -961,8 +1000,18 @@ class BrowserDriver(MuseDriver):
             finished = not (req.cancel and req.cancel.is_set())
         except CDPError as exc:
             await self._close_tab(tab)
-            message = f"browser error: {exc}"
-            raise UpstreamError(message) from exc
+            raise self._browser_error(exc, submitted=True) from exc
+        except UpstreamTimeout as exc:
+            exc.retryable = False
+            await self._close_tab(tab)
+            raise
+        except asyncio.CancelledError:
+            await self._close_tab(tab)
+            raise
+        except UpstreamError as exc:
+            if not isinstance(exc, UpstreamQuotaError):
+                exc.retryable = False
+            raise
         else:
             return final
         finally:
@@ -1231,12 +1280,21 @@ class BrowserDriver(MuseDriver):
         cands.sort(key=score, reverse=True)
         return cands[0] if cands and score(cands[0]) > 0 else None
 
-    async def _download(self, tab: Tab, att: dict[str, Any], kind: str) -> MediaResult:
-        res: dict[str, Any] = await tab.session.evaluate(dom.fetch_as_base64(att["src"]),
+    async def _fetch_artifact(self, tab: Tab, source: str, kind: str) -> dict[str, Any]:
+        res: dict[str, Any] = await tab.session.evaluate(dom.fetch_as_base64(source),
                                                          await_promise=True, timeout=300)
         if not (res or {}).get("ok"):
             message = f"failed to download generated {kind}: {(res or {}).get('err')}"
             raise UpstreamError(message)
+        return res
+
+    async def _download(self, tab: Tab, att: dict[str, Any], kind: str) -> MediaResult:
+        source = att["src"]
+        try:
+            res = await self._fetch_artifact(tab, source, kind)
+        except (CDPTimeout, UpstreamError):
+            log.warning("Retrying download of generated %s", kind)
+            res = await self._fetch_artifact(tab, source, kind)
         mime = res.get("mime") or ("video/mp4" if kind == "video" else "image/png")
         media_kind = cast(Literal["image", "video"], kind)
         return MediaResult(data=base64.b64decode(res["b64"]), mime=mime, kind=media_kind,
@@ -1249,16 +1307,32 @@ class BrowserDriver(MuseDriver):
         # Media always starts a fresh thread, so keep tabs holding a chat (or a warm
         # thread) for chats.
         tab = await self._checkout(account, prefer=lambda t: not t.has_state and not t.warm)
+        submitted = False
         try:
-            base = await self._prepare(tab, prompt, images)
+            await self._new_thread(tab)
+            base = await self._state(tab)
+            await self._attach(tab, images)
+            await self._fill_input(tab, prompt)
+            submitted = True
+            await self._submit_input(tab)
             att = await self._wait_media(
                 tab, base, kind, timeout, on_progress=on_progress, cancel=cancel,
             )
             return await self._download(tab, att, kind)
         except CDPError as exc:
             await self._close_tab(tab)
-            message = f"browser error: {exc}"
-            raise UpstreamError(message) from exc
+            raise self._browser_error(exc, submitted=submitted) from exc
+        except UpstreamTimeout as exc:
+            exc.retryable = not submitted
+            await self._close_tab(tab)
+            raise
+        except asyncio.CancelledError:
+            await self._close_tab(tab)
+            raise
+        except UpstreamError as exc:
+            if submitted and not isinstance(exc, UpstreamQuotaError):
+                exc.retryable = False
+            raise
         finally:
             await self._checkin(tab)
 
@@ -1266,10 +1340,15 @@ class BrowserDriver(MuseDriver):
         prompt = self._media_prompt(req.prompt, "image", req.size)
         results: list[MediaResult] = []
         for _ in range(max(1, req.n)):
-            r = await self._generate(
-                account, prompt, req.reference_images, "image", req.timeout,
-                on_progress=req.on_progress, cancel=req.cancel,
-            )
+            try:
+                r = await self._generate(
+                    account, prompt, req.reference_images, "image", req.timeout,
+                    on_progress=req.on_progress, cancel=req.cancel,
+                )
+            except UpstreamError as exc:
+                if results:
+                    exc.retryable = False
+                raise
             r.revised_prompt = req.prompt
             results.append(r)
         return results

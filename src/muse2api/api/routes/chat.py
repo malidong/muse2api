@@ -20,6 +20,7 @@ from ...drivers.base import ChatRequest, InputImage
 from ...errors import InvalidRequest, Muse2APIError
 from ...services.container import Services
 from ..deps import conversation_key, get_services, require_api_key
+from ..disconnect import while_connected
 from ..schemas import ChatCompletionRequest
 
 log = logging.getLogger(__name__)
@@ -234,10 +235,8 @@ async def chat_completions(body: ChatCompletionRequest, request: Request,
     request.state.model = body.model  # logged even if it does not resolve
     spec = resolve_model(body.model, "chat")
     request.state.model = body.model or spec.id
-    user_q = _last_user_query_from_body(body)
-    tool_names = _available_tool_names(body)
-    log.info("chat_completions: stream=%s, tools=%s, user_q=%r, msgs=%d",
-             body.stream, tool_names, user_q, len(body.messages))
+    log.debug("chat_completions stream=%s tools=%d messages=%d",
+              body.stream, len(_available_tool_names(body)), len(body.messages))
     flat = flatten_messages([m.model_dump() for m in body.messages], tools=body.tools)
     if not flat.text and not flat.images:
         message = "messages contain no text or images"
@@ -251,7 +250,8 @@ async def chat_completions(body: ChatCompletionRequest, request: Request,
     ids = _CompletionIds(completion_id, created, model_name)
     if not body.stream:
         # The driver's final reply text itself, not a join of streamed deltas.
-        return _non_streaming(await svc.gateway.chat_complete(req), body, flat, ids)
+        text = await while_connected(request, svc.gateway.chat_complete(req))
+        return _non_streaming(text, body, flat, ids)
 
     return await _streaming(svc.gateway.chat_stream(req), _StreamCtx(svc, body, flat, ids, cancel))
 
@@ -290,8 +290,6 @@ async def _stream_tools(stream: AsyncIterator[str], ctx: _StreamCtx,
     async for delta in stream:
         produced += delta
     user_q = _last_user_query_from_body(ctx.body)
-    log.info("_stream_tools: produced len=%d, user_q=%r, text_preview=%r",
-             len(produced), user_q, produced[:100])
     tool_calls, remaining = extract_tool_calls(
         produced, _available_tool_names(ctx.body), user_query=user_q,
     )
