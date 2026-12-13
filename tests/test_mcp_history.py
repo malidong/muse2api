@@ -9,6 +9,7 @@ from pathlib import Path
 import httpx
 import pytest
 from fastapi.testclient import TestClient
+from starlette.applications import Starlette
 
 pytest.importorskip("mcp")
 
@@ -128,6 +129,15 @@ async def test_history_routes_require_separate_admin_credential(tmp_path: Path, 
             result = sidecar.put("/admin/history", headers=headers, json={"retention_days": 1})
             assert result.json() == {"retention_days": 1}
             assert sidecar.get("/admin/history", headers=headers).json()["total"] == 0
+
+    mounted = Starlette()
+    mounted.mount("/companion", app)
+    with TestClient(mounted) as sidecar:
+        path = "/companion/admin/history"
+        tool_headers = {"Authorization": "Bearer tool-token"}
+        assert sidecar.get(path, headers=tool_headers).status_code == 401
+        assert sidecar.put(path, headers=tool_headers, json={"retention_days": 0}).status_code == 401
+        assert sidecar.get(path, headers=headers).json()["retention_days"] == 1
 
 
 def test_dashboard_proxies_only_admin_requests(

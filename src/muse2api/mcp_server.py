@@ -24,6 +24,7 @@ from pydantic import Field
 from starlette.datastructures import Headers
 from starlette.requests import Request
 from starlette.responses import JSONResponse, Response
+from starlette.routing import get_route_path
 from starlette.types import ASGIApp, Receive, Scope, Send
 
 from .core.mcp_history_models import HistoryQuery, HistoryRetention
@@ -161,7 +162,7 @@ class RequireBearer:
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
         if scope["type"] == "http":
             expected = self.expected
-            if scope["path"].rstrip("/") == _HISTORY_ADMIN_PATH:
+            if get_route_path(scope).rstrip("/") == _HISTORY_ADMIN_PATH:
                 expected = self.admin_expected
                 if not expected:
                     await Response(status_code=404)(scope, receive, send)
