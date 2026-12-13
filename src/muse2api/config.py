@@ -35,6 +35,8 @@ class Settings(BaseSettings):
     # --- auth ---
     api_key: str = Field(default="", description="Bearer key for /v1/*. Auto-generated if empty.")
     admin_key: str = Field(default="", description="Bearer key for /admin/*. Falls back to api_key.")
+    mcp_admin_url: str = Field(default="", description="Internal base URL of the MCP companion.")
+    mcp_admin_token: str = Field(default="", repr=False, description="Private MCP history administration token.")
 
     # --- storage ---
     data_dir: Path = Path("data")

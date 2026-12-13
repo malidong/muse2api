@@ -129,7 +129,7 @@ h2 .link { margin-left: auto; text-transform: none; letter-spacing: 0; font-weig
 .btn:disabled { opacity: .5; cursor: default; }
 a.link, button.link { color: var(--accent); background: none; border: 0; padding: 0; cursor: pointer; text-decoration: none; font-size: 12.5px; }
 a.link:hover, button.link:hover { text-decoration: underline; }
-input[type=text], input[type=password], select, textarea { background: var(--panel); border: 1px solid var(--border-strong); border-radius: 7px; padding: 6px 9px; min-width: 0; }
+input[type=text], input[type=password], input[type=url], select, textarea { background: var(--panel); border: 1px solid var(--border-strong); border-radius: 7px; padding: 6px 9px; min-width: 0; }
 input:focus-visible, select:focus-visible, textarea:focus-visible, button:focus-visible, a:focus-visible, tr:focus-visible { outline: 2px solid var(--accent); outline-offset: -1px; }
 label.chk { display: inline-flex; gap: 6px; align-items: center; color: var(--muted); cursor: pointer; font-size: 13px; }
 .seg { display: inline-flex; border: 1px solid var(--border-strong); border-radius: 7px; overflow: hidden; background: var(--panel); }
@@ -257,6 +257,24 @@ tr.builtin td:first-child b { font-family: var(--mono); font-size: 12.5px; }
 .switch input:checked + span { background: var(--ok); }
 .switch input:checked + span::after { transform: translateX(14px); }
 .switch input:focus-visible + span { outline: 2px solid var(--accent); outline-offset: 1px; }
+.mcp-panel { margin-bottom: 10px; }
+.mcp-access { display: flex; align-items: center; justify-content: space-between; gap: 14px; }
+.mcp-panel h2, .mcp-panel h3 { margin: 0; }
+.mcp-panel p { margin: 3px 0 0; font-size: 12px; }
+.mcp-access .row { flex-wrap: nowrap; }
+.mcp-access input:disabled + span { cursor: default; opacity: .6; }
+.mcp-config { margin-top: 12px; padding-top: 12px; border-top: 1px solid var(--border); }
+.mcp-config h3 { font-size: 13px; }
+.mcp-config .row { margin-top: 10px; }
+.mcp-config-fields { display: flex; flex-wrap: wrap; gap: 10px; margin-top: 9px; }
+.mcp-config-fields .endpoint { flex: 1 1 230px; min-width: 0; }
+.mcp-config-fields input { width: 100%; min-width: 0; }
+.mcp-history { margin-top: 12px; padding-top: 12px; border-top: 1px solid var(--border); }
+.mcp-history form { margin-top: 9px; align-items: end; }
+.mcp-history input { width: 8rem; }
+.mcp-history .tablewrap { margin-top: 8px; }
+.mcp-history td:first-child { overflow-wrap: anywhere; }
+.mcp-history .row:last-child { margin-top: 8px; }
 
 /* ---------- modal & toast ---------- */
 .overlay { position: fixed; inset: 0; background: rgba(8, 12, 14, .5); display: flex; align-items: center; justify-content: center; padding: 16px; z-index: 60; animation: fade .12s ease-out; }
@@ -403,6 +421,66 @@ dl.kv dd { margin: 0; overflow-wrap: anywhere; font-family: var(--mono); font-si
             </div>
             <button class="btn" id="ov-refresh" type="button"><svg class="i"><use href="#i-refresh"/></svg>Refresh</button>
           </div>
+        </div>
+        <div class="panel pad mcp-panel">
+          <div class="mcp-access">
+            <div>
+              <h2 id="mcp-access-title">MCP tool access</h2>
+              <p id="mcp-access-help" class="muted">Allow new tool calls from clients connected to the Muse MCP companion.</p>
+            </div>
+            <div class="row">
+              <span id="mcp-access-status" class="muted" role="status">Loading…</span>
+              <label class="switch"><input type="checkbox" id="mcp-access" role="switch"
+                aria-labelledby="mcp-access-title" aria-describedby="mcp-access-help" disabled><span></span></label>
+            </div>
+          </div>
+          <form class="mcp-config" id="mcp-config" aria-labelledby="mcp-config-title">
+            <h3 id="mcp-config-title">Client configuration</h3>
+            <p class="muted">These settings apply to downloaded files. Merge the Muse entry into your client configuration.</p>
+            <div class="mcp-config-fields">
+              <label class="f">Connection
+                <select id="mcp-config-connection">
+                  <option value="direct">Direct</option>
+                  <option value="litellm">Via LiteLLM</option>
+                </select>
+              </label>
+              <label class="f endpoint">MCP endpoint
+                <input type="url" id="mcp-config-endpoint" class="mono" required spellcheck="false"
+                  value="http://127.0.0.1:18611/mcp">
+              </label>
+              <label class="f" id="mcp-config-alias-field" hidden>LiteLLM server alias
+                <input type="text" id="mcp-config-alias" class="mono" required disabled
+                  value="muse" pattern="[A-Za-z0-9_\-]{1,64}" spellcheck="false">
+              </label>
+            </div>
+            <p id="mcp-config-auth" class="muted"></p>
+            <div class="row">
+              <button type="submit" value="claude" class="btn">Download for Claude Code</button>
+              <button type="submit" value="antigravity" class="btn">Download for Antigravity</button>
+              <button type="submit" value="codex" class="btn">Download for Codex</button>
+            </div>
+          </form>
+          <section class="mcp-history" aria-labelledby="mcp-history-title">
+            <h3 id="mcp-history-title">Saved conversations</h3>
+            <form class="row" id="mcp-history-policy">
+              <label class="f">Keep after last use (days)
+                <input type="number" id="mcp-history-days" min="0" max="36500" step="1" value="7" required disabled>
+              </label>
+              <button type="submit" class="btn" id="mcp-history-save" disabled>Save retention</button>
+            </form>
+            <p class="muted">Use 0 to keep conversations indefinitely. Shortening the period removes conversations that already exceed it.</p>
+            <p class="muted" id="mcp-history-status" role="status">Loading…</p>
+            <div class="tablewrap" id="mcp-history-table" hidden>
+              <table>
+                <thead><tr><th scope="col">Conversation</th><th scope="col">Last used</th><th scope="col">Status</th></tr></thead>
+                <tbody id="mcp-history-rows"></tbody>
+              </table>
+            </div>
+            <div class="row" id="mcp-history-pagination" hidden>
+              <button type="button" class="btn sm" id="mcp-history-prev" disabled>Newer</button>
+              <button type="button" class="btn sm" id="mcp-history-next" disabled>Older</button>
+            </div>
+          </section>
         </div>
         <div class="tiles" id="tiles"></div>
         <h2>Requests over time</h2>
@@ -608,6 +686,14 @@ dl.kv dd { margin: 0; overflow-wrap: anywhere; font-family: var(--mono); font-si
       if (e instanceof AuthError) { setKey(""); stop(); showLogin("Admin key is invalid or has changed."); }
       else toast(e.message || String(e));
     }
+  }
+  async function downloadFile(response, filename) {
+    const url = URL.createObjectURL(await response.blob());
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = filename;
+    a.click();
+    setTimeout(() => URL.revokeObjectURL(url), 5000);
   }
 
   // ---- theme ----
@@ -917,12 +1003,7 @@ dl.kv dd { margin: 0; overflow-wrap: anywhere; font-family: var(--mono); font-si
       const res = await fetch("/admin/extension.zip", {headers: {Authorization: `Bearer ${getKey()}`}});
       if (res.status === 404) { toast("This server does not include the extension"); return; }
       if (!res.ok) { toast(`Failed to download the extension: HTTP ${res.status}`); return; }
-      const blob = await res.blob();
-      const url = URL.createObjectURL(blob);
-      const a = document.createElement("a");
-      a.href = url; a.download = "muse2api-cookie-extension.zip";
-      a.click();
-      setTimeout(() => URL.revokeObjectURL(url), 5000);
+      await downloadFile(res, "muse2api-cookie-extension.zip");
     } finally { btn.disabled = false; }
   }));
 
@@ -1034,8 +1115,171 @@ dl.kv dd { margin: 0; overflow-wrap: anywhere; font-family: var(--mono); font-si
     }, 150);
   });
 
+  const mcpAccess = $("#mcp-access");
+  const mcpStatus = $("#mcp-access-status");
+  let mcpSaving = false;
+  let mcpRevision = 0;
+  function renderMcpAccess(enabled) {
+    mcpAccess.checked = enabled === true;
+    mcpAccess.disabled = typeof enabled !== "boolean" || mcpSaving;
+    mcpStatus.textContent = enabled === true ? "Enabled" : enabled === false ? "Disabled" : "Unavailable";
+  }
+  async function loadMcpAccess() {
+    if (mcpSaving) return;
+    const revision = ++mcpRevision;
+    try {
+      const {enabled} = await api("/admin/mcp");
+      if (revision === mcpRevision) renderMcpAccess(enabled);
+    } catch (e) {
+      if (revision !== mcpRevision) return;
+      renderMcpAccess(undefined);
+      if (e instanceof AuthError) throw e;
+    }
+  }
+  mcpAccess.addEventListener("change", () => guarded(async () => {
+    const enabled = mcpAccess.checked;
+    ++mcpRevision;
+    mcpSaving = true;
+    mcpAccess.disabled = true;
+    mcpStatus.textContent = "Saving…";
+    let saved;
+    try {
+      saved = (await api("/admin/mcp", {method: "PUT", body: {enabled}})).enabled;
+    } finally {
+      mcpSaving = false;
+      renderMcpAccess(saved);
+    }
+  }));
+
+  const mcpForm = $("#mcp-config");
+  const mcpConnection = $("#mcp-config-connection");
+  const mcpEndpoint = $("#mcp-config-endpoint");
+  const mcpAlias = $("#mcp-config-alias");
+  const mcpEndpoints = {
+    direct: store.get("muse2api.mcp.direct") || "http://127.0.0.1:18611/mcp",
+    litellm: store.get("muse2api.mcp.litellm") || "http://127.0.0.1:4000/muse/mcp",
+  };
+  let mcpConnectionMode = store.get("muse2api.mcp.connection") === "litellm" ? "litellm" : "direct";
+  mcpConnection.value = mcpConnectionMode;
+  mcpAlias.value = store.get("muse2api.mcp.alias") || "muse";
+  function renderMcpConnection() {
+    const gateway = mcpConnectionMode === "litellm";
+    mcpEndpoint.value = mcpEndpoints[mcpConnectionMode];
+    $("#mcp-config-alias-field").hidden = !gateway;
+    mcpAlias.disabled = !gateway;
+    $("#mcp-config-auth").textContent = gateway
+      ? "Set MUSE_LITELLM_AUTHORIZATION and MUSE_UPSTREAM_AUTHORIZATION for Codex and Claude Code. Fill the token placeholders in Antigravity."
+      : "Set MUSE_MCP_TOKEN for Codex and Claude Code. Fill the token placeholder in Antigravity.";
+  }
+  renderMcpConnection();
+  mcpConnection.addEventListener("change", () => {
+    mcpEndpoints[mcpConnectionMode] = mcpEndpoint.value;
+    mcpConnectionMode = mcpConnection.value;
+    renderMcpConnection();
+  });
+  mcpForm.addEventListener("submit", (e) => {
+    e.preventDefault();
+    const button = e.submitter || mcpForm.querySelector("button");
+    guarded(async () => {
+      const connection = mcpConnection.value;
+      const endpoint = mcpEndpoint.value.trim();
+      const alias = mcpAlias.value.trim();
+      button.disabled = true;
+      try {
+        const res = await fetch(`/admin/mcp/config/${button.value}`, {
+          method: "POST",
+          headers: {Authorization: `Bearer ${getKey()}`, "Content-Type": "application/json"},
+          body: JSON.stringify(connection === "litellm" ? {endpoint, connection, alias} : {endpoint, connection}),
+        });
+        if (res.status === 401) throw new AuthError("unauthorized");
+        if (!res.ok) {
+          const details = await res.json().catch(() => ({}));
+          throw new Error(details.error?.message || `Could not generate the configuration (HTTP ${res.status}).`);
+        }
+        const filename = res.headers.get("Content-Disposition")?.match(/filename="([\w.-]+)"/)?.[1];
+        await downloadFile(res, filename || `muse-${button.value}`);
+        mcpEndpoints[connection] = endpoint;
+        store.set("muse2api.mcp.connection", connection);
+        store.set(`muse2api.mcp.${connection}`, endpoint);
+        if (connection === "litellm") store.set("muse2api.mcp.alias", alias);
+      } finally {
+        button.disabled = false;
+      }
+    });
+  });
+
+  const mcpHistoryDays = $("#mcp-history-days");
+  const mcpHistorySave = $("#mcp-history-save");
+  const mcpHistoryStatus = $("#mcp-history-status");
+  const mcpHistoryPageSize = 25;
+  let mcpHistoryOffset = 0;
+  let mcpHistoryRetention;
+  let mcpHistorySaving = false;
+  let mcpHistoryRevision = 0;
+
+  async function loadMcpHistory(offset = mcpHistoryOffset) {
+    if (mcpHistorySaving) return;
+    const revision = ++mcpHistoryRevision;
+    const historyPage = (start) => api(`/admin/mcp/history?offset=${start}&limit=${mcpHistoryPageSize}`);
+    try {
+      let page = await historyPage(offset);
+      if (offset && offset >= page.total) {
+        offset = Math.floor(Math.max(0, page.total - 1) / mcpHistoryPageSize) * mcpHistoryPageSize;
+        page = await historyPage(offset);
+      }
+      if (revision !== mcpHistoryRevision) return;
+      mcpHistoryOffset = offset;
+      if (mcpHistoryRetention === undefined || mcpHistoryDays.value === String(mcpHistoryRetention)) {
+        mcpHistoryDays.value = page.retention_days;
+      }
+      mcpHistoryRetention = page.retention_days;
+      mcpHistoryDays.disabled = mcpHistorySave.disabled = false;
+      const end = offset + page.conversations.length;
+      mcpHistoryStatus.textContent = page.total
+        ? `${fmtNum(offset + 1)}–${fmtNum(end)} of ${fmtNum(page.total)} conversations`
+        : "No saved conversations.";
+      $("#mcp-history-rows").innerHTML = page.conversations.map((item) =>
+        `<tr><td class="mono">${esc(item.user)}</td><td>${esc(fullTime(item.last_used))}</td><td>${item.pending ? "Pending or uncertain" : "Saved"}</td></tr>`
+      ).join("");
+      $("#mcp-history-table").hidden = !page.conversations.length;
+      $("#mcp-history-pagination").hidden = page.total <= mcpHistoryPageSize;
+      $("#mcp-history-prev").disabled = offset === 0;
+      $("#mcp-history-next").disabled = end >= page.total;
+    } catch (error) {
+      if (revision !== mcpHistoryRevision) return;
+      mcpHistoryDays.disabled = mcpHistorySave.disabled = true;
+      $("#mcp-history-table").hidden = $("#mcp-history-pagination").hidden = true;
+      mcpHistoryStatus.textContent = error.message;
+      if (error instanceof AuthError) throw error;
+    }
+  }
+  $("#mcp-history-prev").addEventListener("click", () => guarded(() =>
+    loadMcpHistory(Math.max(0, mcpHistoryOffset - mcpHistoryPageSize))));
+  $("#mcp-history-next").addEventListener("click", () => guarded(() =>
+    loadMcpHistory(mcpHistoryOffset + mcpHistoryPageSize)));
+  $("#mcp-history-policy").addEventListener("submit", (e) => {
+    e.preventDefault();
+    guarded(async () => {
+      const retentionDays = mcpHistoryDays.valueAsNumber;
+      mcpHistorySaving = mcpHistoryDays.disabled = mcpHistorySave.disabled = true;
+      ++mcpHistoryRevision;
+      try {
+        const result = await api("/admin/mcp/history", {
+          method: "PUT", body: {retention_days: retentionDays},
+        });
+        mcpHistoryRetention = result.retention_days;
+        mcpHistoryDays.value = result.retention_days;
+      } finally {
+        mcpHistorySaving = mcpHistoryDays.disabled = mcpHistorySave.disabled = false;
+      }
+      await loadMcpHistory(0);
+    });
+  });
+
   async function loadOverview() {
-    const [stats, st] = await Promise.all([api(`/admin/stats?window=${state.window}`), loadAccounts()]);
+    const [stats, st] = await Promise.all([
+      api(`/admin/stats?window=${state.window}`), loadAccounts(), loadMcpAccess(), loadMcpHistory(),
+    ]);
     const pool = st.accounts || {};
     const activeKeys = state.keys.filter((k) => !k.revoked).length;
     $("#tiles").innerHTML = [

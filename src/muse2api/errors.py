@@ -52,6 +52,13 @@ class NoAccountAvailable(Muse2APIError):
     status_code = 503
     error_type = "server_error"
     code = "no_account_available"
+    retry_safe = False
+
+    def to_body(self) -> dict[str, Any]:
+        body = super().to_body()
+        if self.retry_safe:
+            body["error"]["retry_safe"] = True
+        return body
 
 
 # --- upstream (muse.ai) ---

@@ -179,6 +179,8 @@ docker compose up -d --build
 
 ## 接口示例
 
+Codex、Claude Code 和 Antigravity 的接入示例见 [Muse MCP 配置](docs/mcp.md#connect-mcp-clients)。
+
 所有 `/v1/*` 接口都需要请求头 `Authorization: Bearer <API_KEY>`。`/admin/*` 接口用 `MUSE2API_ADMIN_KEY`，没设置时默认和 API key 相同。
 
 **聊天（流式）**

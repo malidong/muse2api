@@ -12,7 +12,7 @@ from typing import Any, TypeVar, cast
 from ..accounts.model import Account
 from ..accounts.pool import AccountPool, Lease
 from ..drivers.base import ChatRequest, ImageRequest, MediaResult, MuseDriver, VideoRequest
-from ..errors import UpstreamError
+from ..errors import NoAccountAvailable, UpstreamError
 from .request_log import note_account
 
 log = logging.getLogger(__name__)
@@ -76,14 +76,20 @@ class Gateway:
 
     @_asynccontextmanager
     async def _lease(self, exclude: list[str], hint: str | None,
-                     kind: str | None = None) -> AsyncIterator[Lease]:
+                     kind: str | None = None, *, first_attempt: bool = False) -> AsyncIterator[Lease]:
         if not self.driver.requires_account and not self.pool.all():
             note_account(_ANONYMOUS.id)
             yield Lease(_ANONYMOUS)
             return
-        async with self.pool.lease(exclude=exclude, hint=hint, kind=kind) as lease:
-            note_account(lease.account.id)
-            yield lease
+        try:
+            async with self.pool.lease(exclude=exclude, hint=hint, kind=kind) as lease:
+                first_attempt = False
+                note_account(lease.account.id)
+                yield lease
+        except NoAccountAvailable as exc:
+            if first_attempt:
+                exc.retry_safe = True
+            raise
 
     def _should_retry(self, exc: UpstreamError, attempt: int, tried: list[str],
                       kind: str | None = None) -> bool:
@@ -120,7 +126,7 @@ class Gateway:
                    kind: str | None = None) -> T:
         tried: list[str] = []
         for attempt in range(self.max_failover + 1):
-            async with self._lease(tried, hint, kind) as lease:
+            async with self._lease(tried, hint, kind, first_attempt=attempt == 0) as lease:
                 try:
                     return await fn(lease.account)
                 except UpstreamError as exc:

@@ -179,6 +179,8 @@ docker compose up -d --build
 
 ## API examples
 
+For Codex, Claude Code, and other MCP clients, see the [Muse MCP setup](docs/mcp.md).
+
 Every `/v1/*` endpoint requires the header `Authorization: Bearer <API_KEY>`. The `/admin/*` endpoints use `MUSE2API_ADMIN_KEY`, which defaults to the API key when unset.
 
 **Chat (streaming)**

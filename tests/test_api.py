@@ -8,7 +8,9 @@ from typing import Any
 import pytest
 from fastapi.testclient import TestClient
 
+from muse2api.app import create_app
 from muse2api.config import Settings
+from muse2api.drivers.mock import MockDriver
 
 
 def test_health(client: TestClient):
@@ -20,6 +22,86 @@ def test_auth_required(client: TestClient):
     r = client.get("/v1/models")
     assert r.status_code == 401
     assert r.json()["error"]["code"] == "invalid_api_key"
+
+
+def test_mcp_access_is_admin_controlled_and_persists(
+    settings: Settings, auth: dict[str, str], admin: dict[str, str]
+):
+    with TestClient(create_app(settings, MockDriver(delay=0))) as client:
+        assert client.get("/mcp/status").status_code == 401
+        assert client.get("/mcp/status", headers=auth).json() == {"enabled": True}
+        assert client.get("/admin/mcp", headers=auth).status_code == 401
+        assert client.get("/admin/mcp", headers=admin).json() == {"enabled": True}
+        assert client.put("/admin/mcp", headers=auth, json={"enabled": False}).status_code == 401
+        assert client.put("/admin/mcp", headers=admin, json={"enabled": "false"}).status_code == 400
+        updated = client.put("/admin/mcp", headers=admin, json={"enabled": False})
+        assert updated.json() == {"enabled": False}
+        assert updated.headers["Cache-Control"] == "no-store"
+
+    with TestClient(create_app(settings, MockDriver(delay=0))) as restarted:
+        status = restarted.get("/mcp/status", headers=auth)
+        assert status.json() == {"enabled": False}
+        assert status.headers["Cache-Control"] == "no-store"
+        assert restarted.get("/v1/models", headers=auth).status_code == 200
+        assert restarted.put("/admin/mcp", headers=admin, json={"enabled": True}).json() == {"enabled": True}
+
+
+@pytest.mark.parametrize("connection", ["direct", "litellm"])
+def test_download_mcp_client_configs(client: TestClient, auth: dict[str, str], admin: dict[str, str], connection):
+    endpoint = "https://llm.example/office/mcp" if connection == "litellm" else "http://127.0.0.1:18611/mcp"
+    args = {"endpoint": endpoint, "connection": connection, "alias": "office"}
+    assert client.post("/admin/mcp/config/codex", headers=auth, json=args).status_code == 401
+    formats = {
+        "codex": ("muse-codex.toml", "application/toml"),
+        "claude": ("muse-claude.json", "application/json"),
+        "antigravity": ("muse-antigravity.json", "application/json"),
+    }
+    downloaded = {}
+    for name, (filename, media_type) in formats.items():
+        response = client.post(f"/admin/mcp/config/{name}", headers=admin, json=args)
+        assert response.status_code == 200, response.text
+        assert response.headers["Content-Disposition"] == f'attachment; filename="{filename}"'
+        assert response.headers["Content-Type"] == media_type
+        assert response.headers["Cache-Control"] == "no-store"
+        assert admin["Authorization"] not in response.text
+        downloaded[name] = response
+
+    codex = downloaded["codex"].text.splitlines()
+    assert codex[:3] == ["[mcp_servers.muse]", f'url = "{endpoint}"', "tool_timeout_sec = 130"]
+    claude = downloaded["claude"].json()["mcpServers"]["muse"]
+    antigravity = downloaded["antigravity"].json()["mcpServers"]["muse"]
+    assert claude["type"] == "http" and claude["url"] == endpoint
+    assert antigravity["serverUrl"] == endpoint and antigravity["timeoutSeconds"] == 130
+    if connection == "litellm":
+        assert codex[4:] == [
+            "[mcp_servers.muse.env_http_headers]",
+            '"x-litellm-api-key" = "MUSE_LITELLM_AUTHORIZATION"',
+            '"x-mcp-office-authorization" = "MUSE_UPSTREAM_AUTHORIZATION"',
+        ]
+        assert claude["headers"] == {
+            "x-litellm-api-key": "${MUSE_LITELLM_AUTHORIZATION}",
+            "x-mcp-office-authorization": "${MUSE_UPSTREAM_AUTHORIZATION}",
+        }
+        assert antigravity["headers"] == {
+            "x-litellm-api-key": "Bearer REPLACE_WITH_YOUR_LITELLM_KEY",
+            "x-mcp-office-authorization": "Bearer REPLACE_WITH_YOUR_MCP_TOKEN",
+        }
+    else:
+        assert codex[3:] == ['bearer_token_env_var = "MUSE_MCP_TOKEN"']
+        assert claude["headers"] == {"Authorization": "Bearer ${MUSE_MCP_TOKEN}"}
+        assert antigravity["headers"] == {"Authorization": "Bearer REPLACE_WITH_YOUR_MCP_TOKEN"}
+
+
+@pytest.mark.parametrize("endpoint", [
+    "file:///tmp/mcp",
+    "https://user:secret@example.test/mcp",
+    "https://example.test/mcp?token=secret",
+    "https://example.test/mcp#fragment",
+])
+def test_download_mcp_config_rejects_unsupported_urls(client: TestClient, admin: dict[str, str], endpoint):
+    response = client.post("/admin/mcp/config/codex", headers=admin, json={"endpoint": endpoint})
+    assert response.status_code == 400
+    assert "Content-Disposition" not in response.headers
 
 
 def test_models(client: TestClient, auth: dict[str, str]):

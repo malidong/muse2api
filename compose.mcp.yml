@@ -1,0 +1,28 @@
+name: muse-mcp
+services:
+  muse-mcp:
+    build:
+      context: .
+      dockerfile: Dockerfile.mcp
+    restart: unless-stopped
+    environment:
+      MUSE2API_URL: ${MUSE2API_URL:-http://muse2api:18610}
+      MUSE2API_API_KEY: ${MUSE2API_API_KEY:?Set a Muse2API client key}
+      MUSE_MCP_TOKEN: ${MUSE_MCP_TOKEN:?Set a separate MCP bearer token}
+      MUSE_MCP_ADMIN_TOKEN: ${MUSE_MCP_ADMIN_TOKEN:-}
+      MUSE_MCP_MEDIA_BASE_URL: ${MUSE_MCP_MEDIA_BASE_URL:-http://127.0.0.1:18610}
+      MUSE_MCP_SEARXNG_URL: ${MUSE_MCP_SEARXNG_URL:-}
+      MUSE_MCP_SYNC_CONCURRENCY: ${MUSE_MCP_SYNC_CONCURRENCY:-1}
+      MUSE_MCP_SYNC_QUEUE_TIMEOUT: ${MUSE_MCP_SYNC_QUEUE_TIMEOUT:-5}
+    ports:
+      - "127.0.0.1:${MUSE_MCP_PORT:-18611}:18611"
+    volumes:
+      - history:/var/lib/muse-mcp
+    networks:
+      - muse
+volumes:
+  history:
+networks:
+  muse:
+    external: true
+    name: ${MUSE2API_NETWORK:-muse2api_default}

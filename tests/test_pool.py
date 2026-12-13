@@ -85,6 +85,25 @@ async def test_gateway_fails_over(tmp_path: Path):
     assert pool.get("a1").success_count == 1  # type: ignore[attr-defined]
 
 
+async def test_chat_capacity_error_identifies_rejection_before_first_dispatch(tmp_path: Path):
+    class FailingChat(_FlakyDriver):
+        async def chat_complete(self, account, req):
+            raise UpstreamError("first dispatch failed")
+
+    pool = await _pool(tmp_path)
+    gateway = Gateway(pool, FailingChat(set()))
+    request = ChatRequest(prompt="hi", model="m")
+    async with pool.lease(exclude={"a0"}):
+        async with pool.lease(exclude={"a1"}):
+            with pytest.raises(NoAccountAvailable) as before_dispatch:
+                await gateway.chat_complete(request)
+        assert before_dispatch.value.to_body()["error"]["retry_safe"] is True
+
+        with pytest.raises(NoAccountAvailable) as after_dispatch:
+            await gateway.chat_complete(request)
+        assert "retry_safe" not in after_dispatch.value.to_body()["error"]
+
+
 async def test_single_account_failure_keeps_original_error(tmp_path: Path):
     pool = await _pool(tmp_path, n=1)
     driver = _FlakyDriver({"a0"})
