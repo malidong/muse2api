@@ -11,6 +11,7 @@ dist/
 htmlcov/
 
 .env
+.env.mcp
 data/
 *.log
 
