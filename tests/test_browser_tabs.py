@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import itertools
+from unittest.mock import AsyncMock
 
 import pytest
 
@@ -125,6 +126,31 @@ async def test_unanswered_cdp_command_reports_the_method_and_releases_pending_co
         with pytest.raises(CDPTimeout, match=r"Page\.navigate"):
             await asyncio.wait_for(session.send("Page.navigate", timeout=0.01), timeout=1)
         assert not session._pending
+    finally:
+        await session.close()
+
+
+async def test_evaluate_applies_current_timeout_in_an_existing_session(monkeypatch):
+    class Socket:
+        async def __aiter__(self):
+            await asyncio.Future()
+            yield ""
+
+        async def close(self):
+            pass
+
+    timeout = 30.0
+    session = CDPSession(Socket(), evaluate_timeout=lambda: timeout)  # type: ignore[arg-type]
+    send = AsyncMock(return_value={"result": {"value": "ok"}})
+    monkeypatch.setattr(session, "send", send)
+    try:
+        assert await session.evaluate("document.title") == "ok"
+        assert send.call_args.kwargs["timeout"] == 30.0
+        timeout = 60.0
+        await session.evaluate("document.title")
+        assert send.call_args.kwargs["timeout"] == 60.0
+        await session.evaluate("document.title", timeout=5.0)
+        assert send.call_args.kwargs["timeout"] == 5.0
     finally:
         await session.close()
 

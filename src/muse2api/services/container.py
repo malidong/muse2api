@@ -13,6 +13,7 @@ from ..core.media import MediaStore
 from ..drivers.base import MuseDriver
 from ..drivers.registry import create_driver
 from .browser_concurrency import BrowserConcurrency
+from .browser_timeouts import BrowserTimeouts
 from .gateway import Gateway
 from .request_log import RequestLog, current_record
 from .tasks import Task, TaskManager
@@ -33,6 +34,8 @@ class Services:
     @classmethod
     def build(cls, settings: Settings, driver: MuseDriver | None = None) -> Services:
         settings.ensure_dirs()
+        if settings.driver == "browser":
+            BrowserTimeouts.restore(settings)
         driver = driver or create_driver(settings)
         browser_limit = (
             BrowserConcurrency.load(settings.data_dir, settings.browser_max_concurrency)

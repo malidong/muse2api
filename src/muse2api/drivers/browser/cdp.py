@@ -26,20 +26,23 @@ class CDPTimeout(CDPError):
 
 
 class CDPSession:
-    def __init__(self, ws: ClientConnection) -> None:
+    def __init__(self, ws: ClientConnection, *, evaluate_timeout: Callable[[], float] | None = None) -> None:
         self._ws = ws
+        self._evaluate_timeout = evaluate_timeout
         self._ids = itertools.count(1)
         self._pending: dict[int, asyncio.Future[dict[str, Any]]] = {}
         self._listeners: dict[str, list[Callable[[dict[str, Any]], None]]] = defaultdict(list)
         self._reader = asyncio.create_task(self._read_loop())
 
     @classmethod
-    async def connect(cls, ws_url: str) -> CDPSession:
+    async def connect(
+        cls, ws_url: str, *, evaluate_timeout: Callable[[], float] | None = None,
+    ) -> CDPSession:
         try:
             ws = await connect(ws_url, max_size=None, ping_interval=None, open_timeout=15)
         except (TimeoutError, asyncio.TimeoutError) as exc:
             raise CDPTimeout("Chromium did not open the DevTools connection within 15s") from exc
-        return cls(ws)
+        return cls(ws, evaluate_timeout=evaluate_timeout)
 
     @property
     def closed(self) -> bool:
@@ -109,7 +112,9 @@ class CDPSession:
                 fut.exception()
 
     async def evaluate(self, expression: str, *, await_promise: bool = False,
-                       timeout: float = 30.0) -> Any:
+                       timeout: float | None = None) -> Any:
+        if timeout is None:
+            timeout = self._evaluate_timeout() if self._evaluate_timeout else 30.0
         res: dict[str, Any] = await self.send(
             "Runtime.evaluate",
             {"expression": expression, "returnByValue": True, "awaitPromise": await_promise},

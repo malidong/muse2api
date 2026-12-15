@@ -22,6 +22,7 @@ from ...accounts.model import Account, AccountStatus
 from ...auth.keys import ApiKey
 from ...errors import InvalidRequest, Muse2APIError, NotFound
 from ...services.browser_concurrency import BrowserConcurrency
+from ...services.browser_timeouts import BrowserTimeouts
 from ...services.container import Services
 from ...services.request_log import RequestQuery
 from ...upstream.muse import missing_session_cookies
@@ -142,6 +143,35 @@ async def set_browser_concurrency(
         raise Muse2APIError("Could not save the browser concurrency limit.",
                            code="browser_concurrency_unavailable") from None
     return await get_browser_concurrency(svc, response)
+
+
+@router.get("/browser/timeouts")
+async def get_browser_timeouts(
+    svc: Annotated[Services, Depends(get_services)], response: Response,
+) -> dict[str, bool | float]:
+    settings = svc.settings
+    response.headers["Cache-Control"] = "no-store"
+    return {
+        "enabled": settings.driver == "browser",
+        "browser_evaluate_timeout": settings.browser_evaluate_timeout,
+        "first_token_timeout": settings.first_token_timeout,
+        "chat_timeout": settings.chat_timeout,
+    }
+
+
+@router.put("/browser/timeouts")
+async def set_browser_timeouts(
+    body: BrowserTimeouts, svc: Annotated[Services, Depends(get_services)], response: Response,
+) -> dict[str, bool | float]:
+    settings = svc.settings
+    if settings.driver != "browser":
+        raise InvalidRequest("Browser timeouts are only available with the browser driver.")
+    try:
+        body.save(settings)
+    except OSError:
+        raise Muse2APIError("Could not save browser timeouts.", code="browser_timeouts_unavailable") from None
+    body.apply(settings)
+    return await get_browser_timeouts(svc, response)
 
 
 @router.get("/accounts")

@@ -10,6 +10,7 @@ from fastapi.testclient import TestClient
 
 from muse2api.app import create_app
 from muse2api.config import Settings
+from muse2api.drivers.base import ChatRequest
 from muse2api.drivers.mock import MockDriver
 
 
@@ -65,6 +66,45 @@ def test_browser_concurrency_requires_admin_and_survives_restart(settings, auth,
         status = client.get(url, headers=admin)
         assert status.json() == {"enabled": True, "limit": 0, "per_account": 4}
         assert status.headers["Cache-Control"] == "no-store"
+
+
+def test_browser_timeouts_update_chat_and_survive_restart(settings, auth, admin, monkeypatch):
+    settings.driver = "browser"
+    settings.first_token_timeout = 120
+    baseline = settings.model_copy()
+    driver = MockDriver(delay=0)
+    chat_timeouts = []
+    chat_stream = driver.chat_stream
+
+    async def capture_timeout(account, req: ChatRequest):
+        chat_timeouts.append(req.first_token_timeout)
+        async for chunk in chat_stream(account, req):
+            yield chunk
+
+    monkeypatch.setattr(driver, "chat_stream", capture_timeout)
+    url = "/admin/browser/timeouts"
+    updated = {"browser_evaluate_timeout": 45.5, "first_token_timeout": 150}
+    with TestClient(create_app(settings, driver)) as client:
+        assert client.get(url, headers=auth).status_code == 401
+        assert client.put(url, headers=auth, json=updated).status_code == 401
+        assert client.get(url, headers=admin).json() == {
+            "enabled": True, "browser_evaluate_timeout": 30, "first_token_timeout": 120, "chat_timeout": 300,
+        }
+        for invalid in (False, 0, -1, "60"):
+            invalid_body = {**updated, "browser_evaluate_timeout": invalid}
+            assert client.put(url, headers=admin, json=invalid_body).status_code == 400
+
+        response = client.put(url, headers=admin, json=updated)
+        assert response.json() == {"enabled": True, **updated, "chat_timeout": 300}
+        assert response.headers["Cache-Control"] == "no-store"
+        assert client.post("/v1/chat/completions", headers=auth, json={
+            "messages": [{"role": "user", "content": "hello"}],
+        }).status_code == 200
+        assert client.post("/v1/responses", headers=auth, json={"input": "hello"}).status_code == 200
+        assert chat_timeouts == [150, 150]
+
+    with TestClient(create_app(baseline, MockDriver(delay=0))) as restarted:
+        assert restarted.get(url, headers=admin).json() == {"enabled": True, **updated, "chat_timeout": 300}
 
 
 @pytest.mark.parametrize("connection", ["direct", "litellm"])

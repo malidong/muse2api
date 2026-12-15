@@ -471,6 +471,20 @@ dl.kv dd { margin: 0; overflow-wrap: anywhere; font-family: var(--mono); font-si
             <p class="muted">Shared by API and MCP browser requests, including background media jobs. Use 0 to rely on per-account limits.</p>
             <p class="muted" id="browser-concurrency-status" role="status">Loading…</p>
           </section>
+          <section class="mcp-history" aria-labelledby="browser-timeouts-title">
+            <h3 id="browser-timeouts-title">Advanced timeouts</h3>
+            <form class="row" id="browser-timeouts-form" aria-describedby="browser-timeouts-help">
+              <label class="f">Chromium page operation (seconds)
+                <input type="number" id="browser-evaluate-timeout" step="any" required disabled>
+              </label>
+              <label class="f">First chat token (seconds)
+                <input type="number" id="first-token-timeout" step="any" required disabled>
+              </label>
+              <button type="submit" class="btn" id="browser-timeouts-save" disabled>Save timeouts</button>
+            </form>
+            <p class="muted" id="browser-timeouts-help">Applies to API and MCP calls. Configure the timeout for the entire request in your client or proxy.</p>
+            <p class="muted" id="browser-timeouts-status" role="status">Loading…</p>
+          </section>
           <section class="mcp-history" aria-labelledby="mcp-history-title">
             <h3 id="mcp-history-title">Saved conversations</h3>
             <form class="row" id="mcp-history-policy">
@@ -1331,10 +1345,77 @@ dl.kv dd { margin: 0; overflow-wrap: anywhere; font-family: var(--mono); font-si
     });
   });
 
+  const browserTimeoutInputs = {
+    browser_evaluate_timeout: $("#browser-evaluate-timeout"),
+    first_token_timeout: $("#first-token-timeout"),
+  };
+  const browserTimeoutSave = $("#browser-timeouts-save");
+  const browserTimeoutStatus = $("#browser-timeouts-status");
+  let browserTimeoutsSaved;
+  let browserTimeoutsSaving = false;
+  let browserTimeoutsRevision = 0;
+
+  function disableBrowserTimeouts(disabled) {
+    browserTimeoutSave.disabled = disabled;
+    for (const input of Object.values(browserTimeoutInputs)) input.disabled = disabled;
+  }
+
+  async function loadBrowserTimeouts(method = "GET", body) {
+    if (method === "GET" && browserTimeoutsSaving) return;
+    const revision = ++browserTimeoutsRevision;
+    try {
+      const policy = await api("/admin/browser/timeouts", {method, body});
+      if (revision !== browserTimeoutsRevision) return;
+      for (const [key, input] of Object.entries(browserTimeoutInputs)) {
+        if (!policy.enabled || method === "PUT" || !browserTimeoutsSaved?.enabled ||
+            input.value === String(browserTimeoutsSaved[key])) {
+          input.value = policy.enabled ? policy[key] : "";
+        }
+      }
+      browserTimeoutsSaved = policy;
+      disableBrowserTimeouts(!policy.enabled);
+      browserTimeoutStatus.textContent = policy.enabled
+        ? `${method === "PUT" ? "Saved. " : ""}Chat reply timeout: ${policy.chat_timeout} seconds.`
+        : "Available with the browser driver.";
+    } catch (error) {
+      if (revision !== browserTimeoutsRevision) return;
+      disableBrowserTimeouts(method === "GET");
+      browserTimeoutStatus.textContent = error.message;
+      if (error instanceof AuthError) throw error;
+    }
+  }
+
+  for (const input of Object.values(browserTimeoutInputs)) {
+    input.addEventListener("input", () => input.setCustomValidity(""));
+  }
+  $("#browser-timeouts-form").addEventListener("submit", (e) => {
+    e.preventDefault();
+    const body = {};
+    for (const [key, input] of Object.entries(browserTimeoutInputs)) {
+      const seconds = input.valueAsNumber;
+      if (!Number.isFinite(seconds) || seconds <= 0) {
+        input.setCustomValidity("Enter a timeout greater than zero.");
+        input.reportValidity();
+        return;
+      }
+      body[key] = seconds;
+    }
+    guarded(async () => {
+      browserTimeoutsSaving = true;
+      disableBrowserTimeouts(true);
+      browserTimeoutStatus.textContent = "Saving…";
+      try {
+        await loadBrowserTimeouts("PUT", body);
+      } finally {
+        browserTimeoutsSaving = false;
+      }
+    });
+  });
+
   async function loadOverview() {
     const [stats, st] = await Promise.all([
       api(`/admin/stats?window=${state.window}`), loadAccounts(), loadMcpAccess(), loadMcpHistory(),
-      loadBrowserConcurrency(),
+      loadBrowserConcurrency(), loadBrowserTimeouts(),
     ]);
     const pool = st.accounts || {};
     const activeKeys = state.keys.filter((k) => !k.revoked).length;

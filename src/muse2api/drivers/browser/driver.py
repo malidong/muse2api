@@ -385,6 +385,7 @@ class BrowserDriver(MuseDriver):
         target_id = target["targetId"]
         session = await CDPSession.connect(
             f"ws://127.0.0.1:{self._chromium.port}/devtools/page/{target_id}",
+            evaluate_timeout=lambda: self.settings.browser_evaluate_timeout,
         )
         for domain in ("Page", "Runtime", "Network"):
             await session.send(f"{domain}.enable")

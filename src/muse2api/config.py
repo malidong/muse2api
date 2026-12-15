@@ -63,6 +63,7 @@ class Settings(BaseSettings):
     )
     browser_profile_dir: Path | None = None
     page_ready_timeout: float = 45.0
+    browser_evaluate_timeout: float = Field(default=30.0, gt=0, allow_inf_nan=False)
     warm_threads: int = Field(
         default=2,
         description="Pre-started muse.ai threads kept per account. A new thread takes muse.ai "
